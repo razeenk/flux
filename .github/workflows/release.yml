@@ -30,7 +30,7 @@ jobs:
             throw "FluxPlayer.exe was not generated."
           }
 
-      - name: Package release archive & checksums
+      - name: Package release archive and checksums
         shell: powershell
         env:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -58,25 +58,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
         run: |
           $ErrorActionPreference = "Stop"
-          $zipPath = ".\dist\FluxPlayer-$env:TAG_NAME-win-x64.zip"
-          $notes = @"
-## Flux Player $env:TAG_NAME
-
-Native Windows x64 video player built with C# / WPF and LibVLC.
-
-### Requirements
-- Windows 10 / 11 (64-bit)
-- 64-bit [VLC media player](https://www.videolan.org/vlc/) installed (for ``libvlc.dll``)
-
-### Downloads
-- **FluxPlayer.exe** — Standalone executable
-- **FluxPlayer-$env:TAG_NAME-win-x64.zip** — Portable archive with executable, README, CHANGELOG, and LICENSE
-- **SHA256SUMS.txt** — SHA-256 verification checksums
-
-See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for full release notes.
-"@
+          $zipName = "FluxPlayer-$env:TAG_NAME-win-x64.zip"
+          $zipPath = ".\dist\$zipName"
+          $notes = @(
+            "## Flux Player $env:TAG_NAME"
+            ""
+            "Native Windows x64 video player built with C# / WPF and LibVLC."
+            ""
+            "### Requirements"
+            "- Windows 10 / 11 (64-bit)"
+            "- 64-bit [VLC media player](https://www.videolan.org/vlc/) installed (for ``libvlc.dll``)"
+            ""
+            "### Downloads"
+            "- **FluxPlayer.exe** — Standalone executable"
+            "- **$zipName** — Portable archive with executable, README, CHANGELOG, and LICENSE"
+            "- **SHA256SUMS.txt** — SHA-256 verification checksums"
+            ""
+            "See [CHANGELOG.md](https://github.com/$env:REPO_NAME/blob/main/CHANGELOG.md) for full release notes."
+          )
           $notesFile = ".\dist\RELEASE_NOTES.md"
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 
