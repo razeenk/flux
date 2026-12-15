@@ -112,14 +112,20 @@ namespace VeloPlayer
         // Player Page (webplayer PlayerPage.tsx + VideoPlayer.tsx + UpNextSidebar.tsx)
         private Grid _playerView;
         private ColumnDefinition _upNextColumn;
+        private Grid _watchLeftGrid;
         private Border _theaterFrame;
         private Grid _theaterInnerGrid;
         private WindowsFormsHost _theaterHost;
         private Border _theaterControlsDock;
+        private Border _watchMetaBar;
+        private TextBlock _watchTitleText;
+        private TextBlock _watchMetaSubText;
+        private DockPanel _fsTitleRow;
         private TextBlock _nowPlayingTitle;
         private TextBlock _timeElapsedText;
         private TextBlock _timeTotalText;
         private Slider _seekSlider;
+        private SeekBarInteraction _seekBarInteraction;
         private Grid _seekContainer;
         private Popup _seekPreviewPopup;
         private Image _seekPreviewImage;
@@ -141,6 +147,9 @@ namespace VeloPlayer
         private Button _fullscreenBtn;
         private LucideIconControl _fullscreenIcon;
         private FullscreenControlsOverlayWindow _fsControlsWindow;
+        private static readonly SolidColorBrush YtBgWatch = WebplayerTheme.Freeze(15, 15, 15);
+        private static readonly SolidColorBrush YtBgCard = WebplayerTheme.Freeze(24, 24, 24);
+        private static readonly SolidColorBrush YtBgChip = WebplayerTheme.Freeze(39, 39, 39);
 
         private Border _upNextSidebar;
         private ListBox _queueListBox;
@@ -190,7 +199,10 @@ namespace VeloPlayer
         private QueueEntry _currentQueueEntry;
         private string _currentPlayingPath;
         private bool _hasActiveMedia;
-        private bool _updatingSeekSlider;
+        private double _pendingSeekTargetRatio = -1.0;
+        private long _pendingSeekTargetMs = -1;
+        private DateTime _pendingSeekUntilUtc = DateTime.MinValue;
+        private double _deferredSeekRatio = -1.0;
         private bool _isFullscreen;
         private bool _fsPlaylistOpen;
         private bool _fsCursorHidden;
@@ -437,6 +449,20 @@ namespace VeloPlayer
             _hudWindow.ShowToast(message);
         }
 
+        private void ShowSeekIndicator(int deltaSeconds)
+        {
+            EnsureHudWindow();
+            SyncHudPosition();
+            _hudWindow.ShowSeekIndicator(deltaSeconds);
+        }
+
+        private void ShowPlayPauseIndicator(bool isPlaying)
+        {
+            EnsureHudWindow();
+            SyncHudPosition();
+            _hudWindow.ShowPlayPauseIndicator(isPlaying);
+        }
+
         private void EnsureHoverController()
         {
             if (_hoverController == null) _hoverController = new HoverPlaybackController(Dispatcher);
@@ -473,6 +499,7 @@ namespace VeloPlayer
             if (_playerView != null) return;
             EnsureSeekPreviewController();
             EnsureVideoPanel();
+            EnsureFullscreenControlsWindow();
             BuildPlayerView();
             int insertIdx = Math.Min(1, _rootGrid.Children.Count);
             _rootGrid.Children.Insert(insertIdx, _playerView);
@@ -1527,64 +1554,186 @@ namespace VeloPlayer
 
         private void BuildPlayerView()
         {
-            // Full-window cinema split matching webplayer PlayerPage.tsx + PlayerPage.module.css (padding 24px, gap 24px)
-            _playerView = new Grid { Background = BgDeep, Visibility = Visibility.Collapsed };
+            // YouTube Watch layout: pure video frame + floating bottom gradient controls, Watch title bar below, Up Next on right
+            _playerView = new Grid { Background = YtBgWatch, Visibility = Visibility.Collapsed };
             _playerView.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             _upNextColumn = new ColumnDefinition { Width = new GridLength(400) };
             _playerView.ColumnDefinitions.Add(_upNextColumn);
 
+            _watchLeftGrid = new Grid { Background = Brushes.Transparent };
+            _watchLeftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            _watchLeftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
             _theaterFrame = new Border
             {
-                Margin = new Thickness(24, 24, 12, 24),
-                CornerRadius = new CornerRadius(16),
-                BorderBrush = BorderSubtle,
+                Margin = new Thickness(20, 16, 10, 8),
+                CornerRadius = new CornerRadius(12),
+                BorderBrush = WebplayerTheme.FreezeA(20, 255, 255, 255),
                 BorderThickness = new Thickness(1),
                 Background = Brushes.Black,
                 ClipToBounds = true
             };
 
             _theaterInnerGrid = new Grid { Background = Brushes.Black };
-            _theaterInnerGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            _theaterInnerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
             _theaterHost = new WindowsFormsHost { Background = Brushes.Black };
-            Grid.SetRow(_theaterHost, 0);
             _theaterInnerGrid.Children.Add(_theaterHost);
+            _theaterFrame.Child = _theaterInnerGrid;
+            Grid.SetRow(_theaterFrame, 0);
+            _watchLeftGrid.Children.Add(_theaterFrame);
 
+            // YouTube Watch-mode Title & Back Bar directly below the video frame
+            _watchMetaBar = new Border
+            {
+                Margin = new Thickness(20, 2, 10, 14),
+                Padding = new Thickness(2, 4, 2, 4),
+                Background = Brushes.Transparent
+            };
+            DockPanel watchMetaDock = new DockPanel();
+
+            Button watchBackBtn = new Button
+            {
+                ToolTip = "Back to Library",
+                Template = CreateRoundIconTemplate(18, YtBgChip),
+                Height = 36,
+                Padding = new Thickness(12, 0, 14, 0),
+                Background = WebplayerTheme.FreezeA(28, 255, 255, 255),
+                Foreground = Brushes.White,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Margin = new Thickness(0, 0, 14, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            StackPanel backContent = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            backContent.Children.Add(new LucideIconControl(LucideIcon.ArrowLeft, 16) { Foreground = Brushes.White, Margin = new Thickness(0, 0, 6, 0) });
+            backContent.Children.Add(new TextBlock
+            {
+                Text = "Back",
+                Foreground = Brushes.White,
+                FontFamily = BodyFont,
+                FontSize = 13,
+                FontWeight = FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            watchBackBtn.Content = backContent;
+            watchBackBtn.Click += delegate { GoHomeFromPlayer(); };
+            DockPanel.SetDock(watchBackBtn, Dock.Left);
+            watchMetaDock.Children.Add(watchBackBtn);
+
+            _theater2xBadge = new Border
+            {
+                Background = WebplayerTheme.FreezeA(210, 0, 0, 0),
+                BorderBrush = AccentPrimary,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(10, 4, 10, 4),
+                Visibility = Visibility.Collapsed,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+                Child = new TextBlock
+                {
+                    Text = "2x >>",
+                    Foreground = AccentPrimary,
+                    FontFamily = BodyFont,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            DockPanel.SetDock(_theater2xBadge, Dock.Right);
+            watchMetaDock.Children.Add(_theater2xBadge);
+
+            StackPanel watchTitleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _watchTitleText = new TextBlock
+            {
+                Text = "Select a video to play",
+                Foreground = WebplayerTheme.Freeze(241, 241, 241),
+                FontFamily = BodyFont,
+                FontSize = 17.5,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            _watchMetaSubText = new TextBlock
+            {
+                Text = "Flux Player",
+                Foreground = WebplayerTheme.Freeze(170, 170, 170),
+                FontFamily = BodyFont,
+                FontSize = 12,
+                Margin = new Thickness(0, 2, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            watchTitleStack.Children.Add(_watchTitleText);
+            watchTitleStack.Children.Add(_watchMetaSubText);
+            watchMetaDock.Children.Add(watchTitleStack);
+
+            _watchMetaBar.Child = watchMetaDock;
+            Grid.SetRow(_watchMetaBar, 1);
+            _watchLeftGrid.Children.Add(_watchMetaBar);
+
+            Grid.SetColumn(_watchLeftGrid, 0);
+            _playerView.Children.Add(_watchLeftGrid);
+
+            // Floating YouTube-style Bottom Gradient Controls Overlay (used in both Windowed Theater & Fullscreen)
             _theaterControlsDock = new Border
             {
-                Background = CreateBrush(14, 15, 18),
-                BorderBrush = CreateBrush(32, 35, 42),
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(12, 4, 12, 12) // 0 0.75rem 0.75rem
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(16, 22, 16, 10)
             };
 
             StackPanel dockStack = new StackPanel();
 
-            // Progress / Seek Bar Row with Live Hover Preview Popup (ProgressBar.module.css: padding 8px 0)
-            _seekContainer = new Grid { Margin = new Thickness(0, 6, 0, 6), Background = Brushes.Transparent };
+            // Fullscreen-only top title row inside gradient overlay
+            _fsTitleRow = new DockPanel
+            {
+                Margin = new Thickness(2, 0, 2, 6),
+                Visibility = Visibility.Collapsed
+            };
+            Button fsBackBtn = CreatePlayerIconButton(LucideIcon.ArrowLeft, 18, "Back to Library");
+            fsBackBtn.Margin = new Thickness(0, 0, 8, 0);
+            fsBackBtn.Click += delegate { GoHomeFromPlayer(); };
+            DockPanel.SetDock(fsBackBtn, Dock.Left);
+            _fsTitleRow.Children.Add(fsBackBtn);
+
+            _nowPlayingTitle = new TextBlock
+            {
+                Text = "Select a video to play",
+                Foreground = Brushes.White,
+                FontFamily = BodyFont,
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            _fsTitleRow.Children.Add(_nowPlayingTitle);
+            dockStack.Children.Add(_fsTitleRow);
+
+            // YouTube Red Progress / Seek Bar Row with Live Hover Preview Popup
+            _seekContainer = new Grid { Margin = new Thickness(0, 2, 0, 4), Background = Brushes.Transparent };
             _seekSlider = new Slider
             {
                 Minimum = 0,
                 Maximum = 1000,
                 Value = 0,
-                IsMoveToPointEnabled = true,
                 VerticalAlignment = VerticalAlignment.Center,
                 Cursor = Cursors.Hand
             };
-            _seekSlider.PreviewMouseLeftButtonUp += delegate
+            _seekBarInteraction = new SeekBarInteraction(
+                _seekSlider,
+                delegate { return _hasActiveMedia && _mainPlayer != null; },
+                OnSeekBarScrubChanged,
+                OnSeekBarCommitted);
+            _seekContainer.MouseMove += OnSeekBarMouseMove;
+            _seekContainer.MouseLeave += delegate
             {
-                if (_hasActiveMedia && _mainPlayer != null && !_updatingSeekSlider)
+                if (_seekBarInteraction == null || !_seekBarInteraction.IsDragging)
                 {
-                    _mainPlayer.Position = (float)(_seekSlider.Value / 1000.0);
+                    _seekPreviewPopup.IsOpen = false;
                 }
             };
-            _seekContainer.MouseMove += OnSeekBarMouseMove;
-            _seekContainer.MouseLeave += delegate { _seekPreviewPopup.IsOpen = false; };
             _seekContainer.Children.Add(_seekSlider);
             dockStack.Children.Add(_seekContainer);
 
-            // Seek Hover Preview Popup
+            // YouTube-style Seek Hover Preview Popup
             _seekPreviewImage = new Image
             {
                 Width = SeekPreviewController.Width,
@@ -1595,12 +1744,12 @@ namespace VeloPlayer
             _seekPreviewTime = new TextBlock
             {
                 Text = "00:00",
-                Foreground = TextPrimary,
-                FontFamily = MonoFont,
-                FontSize = 11.2, // 0.7rem
-                FontWeight = FontWeights.Normal,
+                Foreground = Brushes.White,
+                FontFamily = BodyFont,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 4, 0, 2)
+                Margin = new Thickness(0, 5, 0, 2)
             };
             StackPanel popStack = new StackPanel();
             popStack.Children.Add(new Border
@@ -1621,7 +1770,7 @@ namespace VeloPlayer
                 IsHitTestVisible = false,
                 Child = new Border
                 {
-                    Background = BgCard,
+                    Background = YtBgWatch,
                     BorderBrush = AccentPrimary,
                     BorderThickness = new Thickness(1.5),
                     CornerRadius = new CornerRadius(8),
@@ -1630,24 +1779,21 @@ namespace VeloPlayer
                 }
             };
 
-            // Control Row (exact VideoPlayer.tsx layout)
+            // YouTube Control Row
             DockPanel controlsRow = new DockPanel();
 
             StackPanel leftBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            Button backBtn = CreatePlayerIconButton(LucideIcon.ArrowLeft, 18, "Back to Library");
-            backBtn.Click += delegate { GoHomeFromPlayer(); };
 
-            Button prevBtn = CreatePlayerIconButton(LucideIcon.SkipBack, 18, "Previous video (P)");
-            prevBtn.Margin = new Thickness(4, 0, 0, 0);
-            prevBtn.Click += delegate { PlayPreviousInQueue(); };
-
-            _playPauseIcon = new LucideIconControl(LucideIcon.Play, 20);
-            _playPauseBtn = CreatePlayerIconButton(_playPauseIcon, "Play / Pause (Space)");
-            _playPauseBtn.Margin = new Thickness(4, 0, 0, 0);
+            _playPauseIcon = new LucideIconControl(LucideIcon.Play, 20, true);
+            _playPauseBtn = CreatePlayerIconButton(_playPauseIcon, "Play / Pause (Space / K)");
             _playPauseBtn.Click += delegate { TogglePlayPause(); };
 
-            Button nextBtn = CreatePlayerIconButton(LucideIcon.SkipForward, 18, "Next video (N)");
-            nextBtn.Margin = new Thickness(4, 0, 0, 0);
+            Button prevBtn = CreatePlayerIconButton(new LucideIconControl(LucideIcon.SkipBack, 16, true), "Previous video (P)");
+            prevBtn.Margin = new Thickness(2, 0, 0, 0);
+            prevBtn.Click += delegate { PlayPreviousInQueue(); };
+
+            Button nextBtn = CreatePlayerIconButton(new LucideIconControl(LucideIcon.SkipForward, 16, true), "Next video (N)");
+            nextBtn.Margin = new Thickness(2, 0, 0, 0);
             nextBtn.Click += delegate { PlayNextInQueue(false); };
 
             _muteIcon = new LucideIconControl(_settings.Muted ? LucideIcon.VolumeX : LucideIcon.Volume2, 18);
@@ -1660,10 +1806,11 @@ namespace VeloPlayer
                 Minimum = 0,
                 Maximum = 125,
                 Value = _settings.Volume,
-                Width = 72,
-                Margin = new Thickness(4, 0, 4, 0),
+                Width = 68,
+                Margin = new Thickness(4, 0, 10, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 IsMoveToPointEnabled = true,
+                Focusable = false,
                 ToolTip = "Volume"
             };
             _volumeSlider.ValueChanged += delegate
@@ -1677,13 +1824,12 @@ namespace VeloPlayer
                 _settings.Save();
             };
 
-            _timeElapsedText = new TextBlock { Text = "00:00", Foreground = TextPrimary, FontFamily = MonoFont, FontSize = 12, Opacity = 0.85, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0) };
-            TextBlock timeSlash = new TextBlock { Text = " / ", Foreground = TextPrimary, FontFamily = MonoFont, FontSize = 12, Opacity = 0.85, VerticalAlignment = VerticalAlignment.Center };
-            _timeTotalText = new TextBlock { Text = "00:00", Foreground = TextPrimary, FontFamily = MonoFont, FontSize = 12, Opacity = 0.85, VerticalAlignment = VerticalAlignment.Center };
+            _timeElapsedText = new TextBlock { Text = "00:00", Foreground = Brushes.White, FontFamily = BodyFont, FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            TextBlock timeSlash = new TextBlock { Text = " / ", Foreground = WebplayerTheme.FreezeA(185, 255, 255, 255), FontFamily = BodyFont, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+            _timeTotalText = new TextBlock { Text = "00:00", Foreground = WebplayerTheme.FreezeA(185, 255, 255, 255), FontFamily = BodyFont, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
 
-            leftBtns.Children.Add(backBtn);
-            leftBtns.Children.Add(prevBtn);
             leftBtns.Children.Add(_playPauseBtn);
+            leftBtns.Children.Add(prevBtn);
             leftBtns.Children.Add(nextBtn);
             leftBtns.Children.Add(_muteBtn);
             leftBtns.Children.Add(_volumeSlider);
@@ -1695,17 +1841,17 @@ namespace VeloPlayer
 
             StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
 
-            // Speed readout + slider (exact VideoPlayer.tsx speedControl: 0.75rem = 12px mono, 60px slider)
             _speedLabel = new TextBlock
             {
                 Text = "1x",
                 Foreground = AccentPrimary,
-                FontFamily = MonoFont,
-                FontSize = 12, // 0.75rem
+                FontFamily = BodyFont,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
-                MinWidth = 32,
+                MinWidth = 28,
                 TextAlignment = TextAlignment.Right,
-                Margin = new Thickness(4, 0, 5.6, 0)
+                Margin = new Thickness(4, 0, 6, 0)
             };
             _speedSlider = new Slider
             {
@@ -1716,10 +1862,11 @@ namespace VeloPlayer
                 LargeChange = 0.25,
                 IsSnapToTickEnabled = true,
                 TickFrequency = 0.25,
-                Width = 60,
+                Width = 56,
                 Margin = new Thickness(0, 0, 6, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 IsMoveToPointEnabled = true,
+                Focusable = false,
                 ToolTip = "Playback speed (0.25x - 3.0x)"
             };
             _speedSlider.ValueChanged += delegate
@@ -1729,93 +1876,53 @@ namespace VeloPlayer
                 if (!_is2xHeld) ApplyBasePlaybackRate();
             };
 
-            _audioTrackBtn = CreatePlayerIconButton(LucideIcon.Music, 16, "Cycle audio tracks (MKV/MP4)");
+            _audioTrackBtn = CreatePlayerIconButton(LucideIcon.Music, 17, "Cycle audio tracks (MKV/MP4)");
             _audioTrackBtn.Margin = new Thickness(2, 0, 0, 0);
             _audioTrackBtn.Click += delegate { CycleAudioTrack(); };
 
-            _subTrackBtn = CreatePlayerIconButton(LucideIcon.Captions, 16, "Cycle subtitle tracks (MKV/MP4)");
+            _subTrackBtn = CreatePlayerIconButton(LucideIcon.Captions, 18, "Cycle subtitle tracks (MKV/MP4)");
             _subTrackBtn.Margin = new Thickness(2, 0, 0, 0);
             _subTrackBtn.Click += delegate { CycleSubtitleTrack(); };
 
-            Button pipBtn = CreatePlayerIconButton(LucideIcon.PictureInPicture2, 16, "Pop-Out PiP (Shift+P)");
+            _playerLoopIcon = new LucideIconControl(LucideIcon.Repeat, 17);
+            _playerLoopBtn = CreatePlayerIconButton(_playerLoopIcon, "Cycle loop mode (Shift+L)");
+            _playerLoopBtn.Margin = new Thickness(2, 0, 0, 0);
+            _playerLoopBtn.Click += delegate { CycleLoopMode(); };
+
+            _playerShuffleBtn = CreatePlayerIconButton(LucideIcon.Shuffle, 17, "Toggle shuffle");
+            _playerShuffleBtn.Margin = new Thickness(2, 0, 0, 0);
+            _playerShuffleBtn.Click += delegate { ToggleShuffleMode(); };
+
+            _playlistToggleBtn = CreatePlayerIconButton(LucideIcon.ListVideo, 18, "Toggle Up Next Playlist (Q)");
+            _playlistToggleBtn.Margin = new Thickness(2, 0, 0, 0);
+            _playlistToggleBtn.Click += delegate { TogglePlaylistSidebar(); };
+
+            Button pipBtn = CreatePlayerIconButton(LucideIcon.PictureInPicture2, 17, "Miniplayer / Pop-Out PiP (Shift+P)");
             pipBtn.Margin = new Thickness(2, 0, 0, 0);
             pipBtn.Click += delegate { TogglePopOutPip(); };
 
-            _playerLoopIcon = new LucideIconControl(LucideIcon.Repeat, 16);
-            _playerLoopBtn = CreatePlayerIconButton(_playerLoopIcon, "Cycle loop mode (Shift+L)");
-            _playerLoopBtn.Margin = new Thickness(4, 0, 0, 0);
-            _playerLoopBtn.Click += delegate { CycleLoopMode(); };
-
-            _playerShuffleBtn = CreatePlayerIconButton(LucideIcon.Shuffle, 16, "Toggle shuffle");
-            _playerShuffleBtn.Margin = new Thickness(4, 0, 0, 0);
-            _playerShuffleBtn.Click += delegate { ToggleShuffleMode(); };
-
-            _playlistToggleBtn = CreatePlayerIconButton(LucideIcon.ListVideo, 16, "Toggle Playlist (Q)");
-            _playlistToggleBtn.Margin = new Thickness(4, 0, 0, 0);
-            _playlistToggleBtn.Click += delegate { TogglePlaylistSidebar(); };
-
-            _fullscreenIcon = new LucideIconControl(LucideIcon.Maximize, 16);
-            _fullscreenBtn = CreatePlayerIconButton(_fullscreenIcon, "Toggle Fullscreen (F)");
-            _fullscreenBtn.Margin = new Thickness(4, 0, 0, 0);
+            _fullscreenIcon = new LucideIconControl(LucideIcon.Maximize, 18);
+            _fullscreenBtn = CreatePlayerIconButton(_fullscreenIcon, "Fullscreen (F)");
+            _fullscreenBtn.Margin = new Thickness(2, 0, 0, 0);
             _fullscreenBtn.Click += delegate { ToggleFullscreen(); };
 
             rightBtns.Children.Add(_speedLabel);
             rightBtns.Children.Add(_speedSlider);
             rightBtns.Children.Add(_audioTrackBtn);
             rightBtns.Children.Add(_subTrackBtn);
-            rightBtns.Children.Add(pipBtn);
             rightBtns.Children.Add(_playerLoopBtn);
             rightBtns.Children.Add(_playerShuffleBtn);
             rightBtns.Children.Add(_playlistToggleBtn);
+            rightBtns.Children.Add(pipBtn);
             rightBtns.Children.Add(_fullscreenBtn);
             DockPanel.SetDock(rightBtns, Dock.Right);
             controlsRow.Children.Add(rightBtns);
 
             dockStack.Children.Add(controlsRow);
 
-            // Title + 2x Hold badge row (exact VideoPlayer.tsx titleBar: padding 0.5rem 0 = 8px 0, font-display 0.9rem = 14.4px)
-            DockPanel titleRow = new DockPanel { Margin = new Thickness(0, 8, 0, 4) };
-            _nowPlayingTitle = new TextBlock
-            {
-                Text = "Select a video to play",
-                Foreground = TextPrimary,
-                FontFamily = DisplayFont,
-                FontSize = 14.4, // 0.9rem
-                FontWeight = FontWeights.Medium,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            };
-            DockPanel.SetDock(_nowPlayingTitle, Dock.Left);
-
-            _theater2xBadge = new Border
-            {
-                Background = WebplayerTheme.FreezeA(217, 11, 12, 14),
-                BorderBrush = AccentPrimary,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(11.2, 3, 11.2, 3),
-                Visibility = Visibility.Collapsed,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Child = new TextBlock
-                {
-                    Text = "2x",
-                    Foreground = AccentPrimary,
-                    FontFamily = MonoFont,
-                    FontSize = 14,
-                    FontWeight = FontWeights.Medium
-                }
-            };
-            DockPanel.SetDock(_theater2xBadge, Dock.Right);
-            titleRow.Children.Add(_theater2xBadge);
-            titleRow.Children.Add(_nowPlayingTitle);
-            dockStack.Children.Add(titleRow);
-
             _theaterControlsDock.Child = dockStack;
-            Grid.SetRow(_theaterControlsDock, 1);
-            _theaterInnerGrid.Children.Add(_theaterControlsDock);
-
-            _theaterFrame.Child = _theaterInnerGrid;
-            Grid.SetColumn(_theaterFrame, 0);
-            _playerView.Children.Add(_theaterFrame);
+            EnsureFullscreenControlsWindow();
+            _fsControlsWindow.SetContent(_theaterControlsDock);
 
             BuildUpNextSidebar();
             Grid.SetColumn(_upNextSidebar, 1);
@@ -1835,15 +1942,16 @@ namespace VeloPlayer
             {
                 Content = iconContent,
                 ToolTip = tip,
-                Template = CreateRoundIconTemplate(4, WebplayerTheme.NavHoverBg),
-                Width = 32,
-                Height = 32,
-                Opacity = 0.85,
+                Template = CreateRoundIconTemplate(17, WebplayerTheme.FreezeA(38, 255, 255, 255)),
+                Width = 34,
+                Height = 34,
+                Opacity = 0.92,
                 Background = Brushes.Transparent,
-                Foreground = TextPrimary,
+                Foreground = Brushes.White,
                 BorderBrush = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
+                Focusable = false,
                 Cursor = Cursors.Hand
             };
         }
@@ -1886,10 +1994,7 @@ namespace VeloPlayer
             };
             _inAppPipOverlay.SeekRequested += delegate(double ratio)
             {
-                if (_hasActiveMedia && _mainPlayer != null)
-                {
-                    _mainPlayer.Position = (float)Math.Max(0.0, Math.Min(1.0, ratio));
-                }
+                SeekToRatio(ratio);
             };
             _inAppPipOverlay.DragDeltaRequested += delegate(double dx, double dy)
             {
@@ -1902,13 +2007,13 @@ namespace VeloPlayer
 
         private void BuildUpNextSidebar()
         {
-            // Exact webplayer UpNextSidebar.tsx + UpNextSidebar.module.css
+            // YouTube Watch right-side Up Next / Playlist panel
             _upNextSidebar = new Border
             {
-                Margin = new Thickness(12, 24, 24, 24),
-                CornerRadius = new CornerRadius(16),
-                Background = BgPanel,
-                BorderBrush = BorderSubtle,
+                Margin = new Thickness(10, 16, 20, 16),
+                CornerRadius = new CornerRadius(12),
+                Background = YtBgCard,
+                BorderBrush = WebplayerTheme.FreezeA(26, 255, 255, 255),
                 BorderThickness = new Thickness(1),
                 ClipToBounds = true
             };
@@ -1919,9 +2024,9 @@ namespace VeloPlayer
 
             Border qHeader = new Border
             {
-                Background = BgCardHover,
-                Padding = new Thickness(20, 16, 20, 16), // 1rem 1.25rem
-                BorderBrush = BorderSubtle,
+                Background = CreateBrush(33, 33, 33),
+                Padding = new Thickness(16, 14, 16, 12),
+                BorderBrush = WebplayerTheme.FreezeA(24, 255, 255, 255),
                 BorderThickness = new Thickness(0, 0, 0, 1)
             };
             StackPanel hdrStack = new StackPanel();
@@ -2042,36 +2147,36 @@ namespace VeloPlayer
 
             if (_shuffleBtn != null)
             {
-                _shuffleBtn.Foreground = _settings.Shuffle ? AccentPrimary : TextPrimary;
-                _shuffleBtn.Opacity = _settings.Shuffle ? 1.0 : 0.6;
+                _shuffleBtn.Foreground = _settings.Shuffle ? AccentPrimary : Brushes.White;
+                _shuffleBtn.Opacity = _settings.Shuffle ? 1.0 : 0.65;
                 _shuffleBtn.ToolTip = _settings.Shuffle ? "Shuffle: ON" : "Shuffle: OFF";
             }
             if (_playerShuffleBtn != null)
             {
-                _playerShuffleBtn.Foreground = _settings.Shuffle ? AccentPrimary : TextPrimary;
+                _playerShuffleBtn.Foreground = _settings.Shuffle ? AccentPrimary : Brushes.White;
                 _playerShuffleBtn.Opacity = _settings.Shuffle ? 1.0 : 0.85;
                 _playerShuffleBtn.ToolTip = _settings.Shuffle ? "Shuffle: ON" : "Shuffle: OFF";
             }
             if (_loopBtn != null)
             {
                 if (_loopIcon != null) _loopIcon.Kind = loopKind;
-                _loopBtn.Foreground = loopActive ? AccentPrimary : TextPrimary;
-                _loopBtn.Opacity = loopActive ? 1.0 : 0.6;
+                _loopBtn.Foreground = loopActive ? AccentPrimary : Brushes.White;
+                _loopBtn.Opacity = loopActive ? 1.0 : 0.65;
                 _loopBtn.ToolTip = loopTip;
             }
             if (_playerLoopBtn != null)
             {
                 if (_playerLoopIcon != null) _playerLoopIcon.Kind = loopKind;
-                _playerLoopBtn.Foreground = loopActive ? AccentPrimary : TextPrimary;
+                _playerLoopBtn.Foreground = loopActive ? AccentPrimary : Brushes.White;
                 _playerLoopBtn.Opacity = loopActive ? 1.0 : 0.85;
                 _playerLoopBtn.ToolTip = loopTip;
             }
             if (_playlistToggleBtn != null)
             {
                 bool queueOn = IsPlaylistVisibleInCurrentMode();
-                _playlistToggleBtn.Foreground = queueOn ? AccentPrimary : TextPrimary;
-                _playlistToggleBtn.Opacity = queueOn ? 1.0 : 0.75;
-                _playlistToggleBtn.ToolTip = queueOn ? "Hide Playlist (Q)" : "Show Playlist (Q)";
+                _playlistToggleBtn.Foreground = queueOn ? AccentPrimary : Brushes.White;
+                _playlistToggleBtn.Opacity = queueOn ? 1.0 : 0.85;
+                _playlistToggleBtn.ToolTip = queueOn ? "Hide Up Next (Q)" : "Show Up Next (Q)";
             }
         }
 
@@ -3403,10 +3508,7 @@ namespace VeloPlayer
             };
             _popOutWindow.SeekRequested += delegate(double ratio)
             {
-                if (_hasActiveMedia && _mainPlayer != null)
-                {
-                    _mainPlayer.Position = (float)Math.Max(0.0, Math.Min(1.0, ratio));
-                }
+                SeekToRatio(ratio);
             };
             _popOutWindow.PreviewKeyDown += OnWindowPreviewKeyDown;
             _popOutWindow.PreviewKeyUp += OnWindowPreviewKeyUp;
@@ -4954,6 +5056,7 @@ namespace VeloPlayer
 
             if (_hoverController != null) _hoverController.StopImmediate();
             if (_seekPreviewController != null) _seekPreviewController.ReleaseMedia();
+            ClearPendingSeekState();
             EnsurePlayerViewBuilt();
 
             _currentQueueEntry = entry;
@@ -4977,12 +5080,15 @@ namespace VeloPlayer
             ApplyBasePlaybackRate();
 
             _nowPlayingTitle.Text = entry.DisplayName;
+            if (_watchTitleText != null) _watchTitleText.Text = entry.DisplayName;
+            UpdateWatchSubtitle(entry, 0);
             if (_inAppPipOverlay != null) _inAppPipOverlay.SetTitle(entry.DisplayName);
             if (_popOutWindow != null) _popOutWindow.SetTitle(entry.DisplayName);
             if (_playPauseIcon != null) _playPauseIcon.Kind = LucideIcon.Pause;
 
             UpdateInAppPipVisibility();
             SyncHudPosition();
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
         }
 
         private void PlayNextInQueue(bool fromAutoEnd)
@@ -5034,7 +5140,7 @@ namespace VeloPlayer
             if (_queueEntries.Count == 0) return;
             if (_hasActiveMedia && _mainPlayer != null && _mainPlayer.TimeMs > 3000)
             {
-                _mainPlayer.TimeMs = 0;
+                SeekToRatio(0.0);
                 return;
             }
 
@@ -5053,12 +5159,15 @@ namespace VeloPlayer
         private void StopAndClearPlayback()
         {
             Release2xHold();
+            ClearPendingSeekState();
             if (_mainPlayer != null) _mainPlayer.StopAndReleaseMedia();
             if (_seekPreviewController != null) _seekPreviewController.ReleaseMedia();
             _hasActiveMedia = false;
             _currentPlayingPath = null;
             _currentQueueEntry = null;
             if (_nowPlayingTitle != null) _nowPlayingTitle.Text = "Select a video to play";
+            if (_watchTitleText != null) _watchTitleText.Text = "Select a video to play";
+            if (_watchMetaSubText != null) _watchMetaSubText.Text = "Flux Player";
             if (_inAppPipOverlay != null) _inAppPipOverlay.SetTitle(string.Empty);
             if (_timeElapsedText != null) _timeElapsedText.Text = "00:00";
             if (_timeTotalText != null) _timeTotalText.Text = "00:00";
@@ -5081,6 +5190,9 @@ namespace VeloPlayer
 
         private void SwitchViewMode(PlayerViewMode target)
         {
+            if (_seekPreviewPopup != null) _seekPreviewPopup.IsOpen = false;
+            if (_seekBarInteraction != null) _seekBarInteraction.CancelDrag();
+
             if (target != PlayerViewMode.Theater && _isFullscreen)
             {
                 ToggleFullscreen();
@@ -5090,6 +5202,7 @@ namespace VeloPlayer
 
             if (target == PlayerViewMode.Library)
             {
+                if (_fsControlsWindow != null) _fsControlsWindow.SetControlsVisible(false, true);
                 if (_popOutWindow != null && _popOutWindow.IsVisible) _popOutWindow.Hide();
                 if (_playerView != null) _playerView.Visibility = Visibility.Collapsed;
                 _homeView.Visibility = Visibility.Visible;
@@ -5104,9 +5217,12 @@ namespace VeloPlayer
                 _homeView.Visibility = Visibility.Collapsed;
                 _playerView.Visibility = Visibility.Visible;
                 EnsureVideoPanelAttachedForCurrentMode();
+                UpdateLayout();
+                WakeFullscreenControls();
             }
             else if (target == PlayerViewMode.PopOutPip)
             {
+                if (_fsControlsWindow != null) _fsControlsWindow.SetControlsVisible(false, true);
                 EnsurePopOutWindow();
                 if (!string.IsNullOrEmpty(_currentPlayingPath) && _currentQueueEntry != null)
                 {
@@ -5376,9 +5492,13 @@ namespace VeloPlayer
 
         private void OnPlaybackTick(object sender, EventArgs e)
         {
-            if (_isFullscreen)
+            if (_viewMode == PlayerViewMode.Theater)
             {
                 UpdateFullscreenMouseActivity();
+            }
+            else if (_fsControlsWindow != null && _fsControlsWindow.IsVisible)
+            {
+                _fsControlsWindow.SetControlsVisible(false, true);
             }
 
             if (!_hasActiveMedia || _mainPlayer == null) return;
@@ -5395,52 +5515,202 @@ namespace VeloPlayer
 
             long cur = _mainPlayer.TimeMs;
             long len = _mainPlayer.LengthMs;
-            float pos = _mainPlayer.Position;
+            float rawPos = _mainPlayer.Position;
+
+            if (_deferredSeekRatio >= 0.0 && (st == LibVlcState.Playing || st == LibVlcState.Paused) && len > 0)
+            {
+                double deferred = _deferredSeekRatio;
+                _deferredSeekRatio = -1.0;
+                SeekToRatio(deferred);
+                return;
+            }
+
+            float pos = (len > 0 && cur >= 0)
+                ? (float)Math.Max(0.0, Math.Min(1.0, (double)cur / len))
+                : Math.Max(0.0f, Math.Min(1.0f, rawPos));
 
             if (_currentQueueEntry != null && _currentQueueEntry.Video != null && len > 0 && _currentQueueEntry.Video.DurationMs <= 0)
             {
                 _currentQueueEntry.Video.DurationMs = len;
                 _currentQueueEntry.RefreshFromVideo();
+                UpdateWatchSubtitle(_currentQueueEntry, len);
             }
 
-            _updatingSeekSlider = true;
-            try
+            float displayPos = pos;
+            long displayCur = cur;
+            if (DateTime.UtcNow < _pendingSeekUntilUtc && _pendingSeekTargetRatio >= 0.0)
             {
-                _seekSlider.Value = Math.Max(0, Math.Min(1000, pos * 1000.0));
-                _timeElapsedText.Text = VideoItem.FormatTime(cur);
-                _timeTotalText.Text = VideoItem.FormatTime(len);
+                long catchUpThresholdMs = len > 0 ? Math.Max(150, Math.Min(900, len / 20)) : 900;
+                bool caughtUp = (len > 0 && _pendingSeekTargetMs >= 0 && cur >= 0 && Math.Abs(cur - _pendingSeekTargetMs) < catchUpThresholdMs)
+                    || (len <= 0 && Math.Abs(pos - _pendingSeekTargetRatio) < 0.012);
+                if (caughtUp)
+                {
+                    _pendingSeekUntilUtc = DateTime.MinValue;
+                }
+                else
+                {
+                    displayPos = (float)_pendingSeekTargetRatio;
+                    displayCur = _pendingSeekTargetMs >= 0
+                        ? _pendingSeekTargetMs
+                        : (len > 0 ? (long)Math.Round(_pendingSeekTargetRatio * len) : cur);
+                }
             }
-            finally
+
+            if (_seekBarInteraction == null || !_seekBarInteraction.IsDragging)
             {
-                _updatingSeekSlider = false;
+                _seekSlider.Value = Math.Max(0, Math.Min(1000, displayPos * 1000.0));
+                _timeElapsedText.Text = VideoItem.FormatTime(displayCur);
             }
+            _timeTotalText.Text = VideoItem.FormatTime(len);
 
             if (_inAppPipOverlay != null && _viewMode == PlayerViewMode.Library && _inAppPipCard != null && _inAppPipCard.IsVisible)
             {
-                _inAppPipOverlay.UpdateProgress(pos, playing);
+                _inAppPipOverlay.UpdateProgress(displayPos, playing);
                 _inAppPipOverlay.SyncAndUpdateHover(_inAppPipHost, this, _inAppPipHost.IsVisible && !IsAnyModalOpen());
             }
 
             if (_popOutWindow != null && _popOutWindow.IsVisible)
             {
-                _popOutWindow.UpdateProgress(pos, playing);
+                _popOutWindow.UpdateProgress(displayPos, playing);
             }
+        }
+
+        private void UpdateWatchSubtitle(QueueEntry entry, long durationMsOverride)
+        {
+            if (_watchMetaSubText == null || entry == null) return;
+            string dir = !string.IsNullOrEmpty(entry.FilePath) ? Path.GetDirectoryName(entry.FilePath) : null;
+            string folder = !string.IsNullOrEmpty(dir) ? Path.GetFileName(dir) : "Library";
+            if (string.IsNullOrEmpty(folder)) folder = "Library";
+            long durMs = durationMsOverride > 0
+                ? durationMsOverride
+                : (entry.Video != null && entry.Video.DurationMs > 0 ? entry.Video.DurationMs : 0);
+            string dur = durMs > 0 ? VideoItem.FormatTime(durMs) : "";
+            _watchMetaSubText.Text = string.IsNullOrEmpty(dur) ? folder : string.Format("{0}  •  {1}", folder, dur);
+        }
+
+        private void ClearPendingSeekState()
+        {
+            _pendingSeekTargetRatio = -1.0;
+            _pendingSeekTargetMs = -1;
+            _pendingSeekUntilUtc = DateTime.MinValue;
+            _deferredSeekRatio = -1.0;
+            if (_seekBarInteraction != null) _seekBarInteraction.CancelDrag();
+            if (_seekPreviewPopup != null) _seekPreviewPopup.IsOpen = false;
+        }
+
+        private void SetPendingSeekTarget(double ratio, long targetMs, int holdMs = 550)
+        {
+            _pendingSeekTargetRatio = Math.Max(0.0, Math.Min(1.0, ratio));
+            _pendingSeekTargetMs = targetMs;
+            _pendingSeekUntilUtc = DateTime.UtcNow.AddMilliseconds(holdMs);
+        }
+
+        private void UpdateSeekUiImmediate(double ratio)
+        {
+            double clamped = Math.Max(0.0, Math.Min(1.0, ratio));
+            if (_seekSlider != null && (_seekBarInteraction == null || !_seekBarInteraction.IsDragging))
+            {
+                _seekSlider.Value = clamped * 1000.0;
+            }
+            if (_timeElapsedText != null && _mainPlayer != null)
+            {
+                long len = _mainPlayer.LengthMs;
+                if (len > 0)
+                {
+                    _timeElapsedText.Text = VideoItem.FormatTime((long)Math.Round(clamped * len));
+                }
+            }
+            bool playing = _mainPlayer != null && _mainPlayer.State == LibVlcState.Playing;
+            if (_inAppPipOverlay != null && _viewMode == PlayerViewMode.Library && _inAppPipCard != null && _inAppPipCard.IsVisible)
+            {
+                _inAppPipOverlay.UpdateProgress((float)clamped, playing);
+            }
+            if (_popOutWindow != null && _popOutWindow.IsVisible)
+            {
+                _popOutWindow.UpdateProgress((float)clamped, playing);
+            }
+        }
+
+        private void SeekToRatio(double ratio)
+        {
+            if (!_hasActiveMedia || _mainPlayer == null) return;
+            double clamped = Math.Max(0.0, Math.Min(1.0, ratio));
+
+            LibVlcState st = _mainPlayer.State;
+            if (st == LibVlcState.Ended || st == LibVlcState.Stopped)
+            {
+                if (!string.IsNullOrEmpty(_currentPlayingPath))
+                {
+                    _deferredSeekRatio = clamped;
+                    _mainPlayer.LoadAndPlay(_currentPlayingPath);
+                    ApplyBasePlaybackRate();
+                    SetPendingSeekTarget(clamped, -1, 1500);
+                    UpdateSeekUiImmediate(clamped);
+                }
+                return;
+            }
+
+            _deferredSeekRatio = -1.0;
+            long len = _mainPlayer.LengthMs;
+            if (len > 0)
+            {
+                long maxMs = len > 300 ? len - 200 : len;
+                long targetMs = (long)Math.Round(clamped * len);
+                targetMs = Math.Max(0, Math.Min(maxMs, targetMs));
+                _mainPlayer.TimeMs = targetMs;
+                double finalRatio = Math.Max(0.0, Math.Min(1.0, (double)targetMs / len));
+                SetPendingSeekTarget(finalRatio, targetMs);
+                UpdateSeekUiImmediate(finalRatio);
+            }
+            else
+            {
+                float pos = (float)Math.Min(0.999, clamped);
+                _mainPlayer.Position = pos;
+                SetPendingSeekTarget(pos, -1);
+                UpdateSeekUiImmediate(pos);
+            }
+        }
+
+        private void OnSeekBarScrubChanged(double ratio)
+        {
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+            if (!_hasActiveMedia || _mainPlayer == null) return;
+            long len = _mainPlayer.LengthMs;
+            if (len > 0 && _timeElapsedText != null)
+            {
+                _timeElapsedText.Text = VideoItem.FormatTime((long)Math.Round(ratio * len));
+            }
+        }
+
+        private void OnSeekBarCommitted(double ratio)
+        {
+            SeekToRatio(ratio);
+            if (_seekPreviewPopup != null && _seekContainer != null && !_seekContainer.IsMouseOver)
+            {
+                _seekPreviewPopup.IsOpen = false;
+            }
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
         }
 
         private void OnSeekBarMouseMove(object sender, MouseEventArgs e)
         {
-            if (_isFullscreen) WakeFullscreenControls();
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             if (!_hasActiveMedia || _mainPlayer == null) return;
             long len = _mainPlayer.LengthMs;
             if (len <= 0 || _seekContainer.ActualWidth <= 0) return;
 
-            Point pt = e.GetPosition(_seekContainer);
-            double ratio = Math.Max(0.0, Math.Min(1.0, pt.X / _seekContainer.ActualWidth));
-            long hoverMs = (long)(ratio * len);
+            double ratio = _seekSlider != null && _seekSlider.ActualWidth > 0
+                ? SeekBarInteraction.GetRatioFromSlider(_seekSlider, e.GetPosition(_seekSlider))
+                : Math.Max(0.0, Math.Min(1.0, e.GetPosition(_seekContainer).X / _seekContainer.ActualWidth));
+            long hoverMs = (long)Math.Round(ratio * len);
+
+            double cursorX = e.GetPosition(_seekContainer).X;
+            double popupWidth = SeekPreviewController.Width + 11.0;
+            double maxLeft = Math.Max(0.0, _seekContainer.ActualWidth - popupWidth);
 
             _seekPreviewTime.Text = VideoItem.FormatTime(hoverMs);
-            _seekPreviewPopup.HorizontalOffset = Math.Max(0, pt.X - (SeekPreviewController.Width / 2.0));
-            _seekPreviewPopup.VerticalOffset = -(SeekPreviewController.Height + 38);
+            _seekPreviewPopup.HorizontalOffset = Math.Max(0.0, Math.Min(maxLeft, cursorX - (popupWidth * 0.5)));
+            _seekPreviewPopup.VerticalOffset = -(SeekPreviewController.Height + 42);
             if (!_seekPreviewPopup.IsOpen) _seekPreviewPopup.IsOpen = true;
 
             _seekPreviewController.RequestTime(_currentPlayingPath, hoverMs);
@@ -5455,19 +5725,47 @@ namespace VeloPlayer
                 return;
             }
             if (_mainPlayer == null) return;
+            bool willPlay = !_mainPlayer.IsPlaying;
             _mainPlayer.TogglePause();
-            ShowToast(_mainPlayer.IsPlaying ? "Paused" : "Playing");
-            if (_isFullscreen) WakeFullscreenControls();
+            ShowPlayPauseIndicator(willPlay);
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
         }
 
         private void SeekRelativeMs(long deltaMs)
         {
             if (!_hasActiveMedia || _mainPlayer == null) return;
+            LibVlcState st = _mainPlayer.State;
+            if (st == LibVlcState.Ended || st == LibVlcState.Stopped)
+            {
+                long baseEndedMs = (_currentQueueEntry != null && _currentQueueEntry.Video != null && _currentQueueEntry.Video.DurationMs > 0)
+                    ? _currentQueueEntry.Video.DurationMs
+                    : 0;
+                if (deltaMs < 0 && baseEndedMs > 0)
+                {
+                    double ratio = Math.Max(0.0, Math.Min(1.0, (double)(baseEndedMs + deltaMs) / baseEndedMs));
+                    SeekToRatio(ratio);
+                    ShowSeekIndicator((int)(deltaMs / 1000));
+                    if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+                }
+                return;
+            }
+
             long len = _mainPlayer.LengthMs;
-            long target = Math.Max(0, Math.Min(len > 0 ? len : long.MaxValue, _mainPlayer.TimeMs + deltaMs));
+            long baseMs = (DateTime.UtcNow < _pendingSeekUntilUtc && _pendingSeekTargetMs >= 0)
+                ? _pendingSeekTargetMs
+                : Math.Max(0, _mainPlayer.TimeMs);
+            long maxMs = len > 0 ? (len > 300 ? len - 200 : len) : long.MaxValue;
+            long target = Math.Max(0, Math.Min(maxMs, baseMs + deltaMs));
             _mainPlayer.TimeMs = target;
-            ShowToast((deltaMs >= 0 ? "+" : "") + (deltaMs / 1000) + "s");
-            if (_isFullscreen) WakeFullscreenControls();
+
+            double targetRatio = len > 0
+                ? Math.Max(0.0, Math.Min(1.0, (double)target / len))
+                : Math.Max(0.0, Math.Min(1.0, _mainPlayer.Position));
+            SetPendingSeekTarget(targetRatio, target);
+            UpdateSeekUiImmediate(targetRatio);
+
+            ShowSeekIndicator((int)(deltaMs / 1000));
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
         }
 
         private void ToggleMute()
@@ -5479,7 +5777,7 @@ namespace VeloPlayer
             if (_popOutWindow != null) _popOutWindow.SetMuted(_settings.Muted);
             _settings.Save();
             ShowToast(_settings.Muted ? "Muted" : string.Format("Volume {0}%", _settings.Volume));
-            if (_isFullscreen) WakeFullscreenControls();
+            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
         }
 
         private float GetSelectedBaseRate()
@@ -5541,6 +5839,9 @@ namespace VeloPlayer
                 _theaterFrame.Margin = new Thickness(0);
                 _theaterFrame.CornerRadius = new CornerRadius(0);
                 _theaterFrame.BorderThickness = new Thickness(0);
+                if (_watchMetaBar != null) _watchMetaBar.Visibility = Visibility.Collapsed;
+                if (_fsTitleRow != null) _fsTitleRow.Visibility = Visibility.Visible;
+                if (_theaterControlsDock != null) _theaterControlsDock.Padding = new Thickness(24, 34, 24, 16);
 
                 _upNextSidebar.Margin = new Thickness(0);
                 _upNextSidebar.CornerRadius = new CornerRadius(0);
@@ -5560,21 +5861,26 @@ namespace VeloPlayer
             else
             {
                 double winW = ActualWidth > 0 ? ActualWidth : 1280.0;
-                _upNextSidebar.CornerRadius = new CornerRadius(16);
+                _upNextSidebar.CornerRadius = new CornerRadius(12);
                 _upNextSidebar.BorderThickness = new Thickness(1);
-                _theaterFrame.CornerRadius = new CornerRadius(16);
+                _theaterFrame.CornerRadius = new CornerRadius(12);
                 _theaterFrame.BorderThickness = new Thickness(1);
+                if (_watchMetaBar != null) _watchMetaBar.Visibility = Visibility.Visible;
+                if (_fsTitleRow != null) _fsTitleRow.Visibility = Visibility.Collapsed;
+                if (_theaterControlsDock != null) _theaterControlsDock.Padding = new Thickness(16, 22, 16, 10);
 
                 if (showQueue)
                 {
-                    _theaterFrame.Margin = new Thickness(24, 24, 12, 24);
-                    _upNextSidebar.Margin = new Thickness(12, 24, 24, 24);
+                    _theaterFrame.Margin = new Thickness(20, 16, 10, 8);
+                    if (_watchMetaBar != null) _watchMetaBar.Margin = new Thickness(20, 2, 10, 14);
+                    _upNextSidebar.Margin = new Thickness(10, 16, 20, 16);
                     _upNextSidebar.Visibility = Visibility.Visible;
                     _upNextColumn.Width = new GridLength(winW >= 1024.0 ? 400.0 : 320.0);
                 }
                 else
                 {
-                    _theaterFrame.Margin = new Thickness(24, 24, 24, 24);
+                    _theaterFrame.Margin = new Thickness(20, 16, 20, 8);
+                    if (_watchMetaBar != null) _watchMetaBar.Margin = new Thickness(20, 2, 20, 14);
                     _upNextSidebar.Visibility = Visibility.Collapsed;
                     _upNextColumn.Width = new GridLength(0);
                 }
@@ -5611,7 +5917,9 @@ namespace VeloPlayer
                 _settings.Save();
                 ApplyPlayerLayoutState();
                 UpdateLayout();
+                SyncFsControlsPosition();
                 SyncHudPosition();
+                WakeFullscreenControls();
                 ShowToast(_settings.QueueOpen ? "Playlist: ON" : "Playlist: OFF");
             }
         }
@@ -5624,14 +5932,14 @@ namespace VeloPlayer
             _fsControlsWindow.PreviewKeyUp += OnWindowPreviewKeyUp;
             _fsControlsWindow.MouseMove += delegate
             {
-                if (_isFullscreen) WakeFullscreenControls();
+                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             };
         }
 
         private void SyncFsControlsPosition()
         {
             if (_fsControlsWindow == null) return;
-            if (!_isFullscreen || _viewMode != PlayerViewMode.Theater || !_theaterHost.IsVisible)
+            if (_viewMode != PlayerViewMode.Theater || _theaterHost == null || !_theaterHost.IsVisible || WindowState == WindowState.Minimized || !IsVisible || IsAnyModalOpen())
             {
                 _fsControlsWindow.SetControlsVisible(false, true);
                 return;
@@ -5649,9 +5957,9 @@ namespace VeloPlayer
 
         private void WakeFullscreenControls()
         {
-            if (!_isFullscreen || _viewMode != PlayerViewMode.Theater) return;
+            if (_viewMode != PlayerViewMode.Theater || IsAnyModalOpen() || WindowState == WindowState.Minimized || !IsVisible) return;
             SetFsCursorHidden(false);
-            if (_fsControlsWindow != null)
+            if (_fsControlsWindow != null && _theaterHost != null && _theaterHost.IsVisible)
             {
                 _fsControlsWindow.SyncToHost(_theaterHost, this);
                 _fsControlsWindow.SetControlsVisible(true, false);
@@ -5662,21 +5970,67 @@ namespace VeloPlayer
 
         private void UpdateFullscreenMouseActivity()
         {
-            if (!_isFullscreen || _viewMode != PlayerViewMode.Theater) return;
+            if (_viewMode != PlayerViewMode.Theater) return;
+            if (IsAnyModalOpen() || WindowState == WindowState.Minimized || !IsVisible || _theaterHost == null || !_theaterHost.IsVisible)
+            {
+                if (_fsControlsWindow != null) _fsControlsWindow.SetControlsVisible(false, true);
+                return;
+            }
+
+            if (_hasActiveMedia && _mainPlayer != null && !_mainPlayer.IsPlaying)
+            {
+                SetFsCursorHidden(false);
+                if (_fsControlsWindow != null && !_fsControlsWindow.IsControlsVisible)
+                {
+                    _fsControlsWindow.SyncToHost(_theaterHost, this);
+                    _fsControlsWindow.SetControlsVisible(true, false);
+                }
+            }
+
             NativeMethods.POINT pt;
             if (!NativeMethods.GetCursorPos(out pt)) return;
             if (!_hasLastFsCursorPt || Math.Abs(pt.X - _lastFsCursorPt.X) >= 2 || Math.Abs(pt.Y - _lastFsCursorPt.Y) >= 2)
             {
                 _lastFsCursorPt = pt;
                 _hasLastFsCursorPt = true;
-                WakeFullscreenControls();
+                if (_isFullscreen)
+                {
+                    WakeFullscreenControls();
+                    return;
+                }
+                IntPtr hitHwnd = NativeMethods.WindowFromPoint(pt);
+                if (hitHwnd != IntPtr.Zero)
+                {
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(hitHwnd, out pid);
+                    if (pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id)
+                    {
+                        try
+                        {
+                            Point topLeft = _theaterHost.PointToScreen(new Point(0, 0));
+                            PresentationSource src = PresentationSource.FromVisual(this);
+                            double dpiX = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformToDevice.M11 : 1.0;
+                            double dpiY = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformToDevice.M22 : 1.0;
+                            double physW = _theaterHost.ActualWidth * dpiX;
+                            double physH = _theaterHost.ActualHeight * dpiY;
+                            if (pt.X >= topLeft.X && pt.X <= topLeft.X + physW &&
+                                pt.Y >= topLeft.Y && pt.Y <= topLeft.Y + physH)
+                            {
+                                WakeFullscreenControls();
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
             }
         }
 
         private void OnFullscreenIdleTick(object sender, EventArgs e)
         {
             _fsIdleTimer.Stop();
-            if (!_isFullscreen || _viewMode != PlayerViewMode.Theater || IsAnyModalOpen()) return;
+            if (_viewMode != PlayerViewMode.Theater || IsAnyModalOpen()) return;
 
             // Keep controls visible while paused so user can easily inspect or resume
             if (_hasActiveMedia && _mainPlayer != null && !_mainPlayer.IsPlaying)
@@ -5686,6 +6040,9 @@ namespace VeloPlayer
 
             if ((_fsControlsWindow != null && _fsControlsWindow.IsCursorInside()) ||
                 (_seekPreviewPopup != null && _seekPreviewPopup.IsOpen) ||
+                (_seekBarInteraction != null && _seekBarInteraction.IsDragging) ||
+                (_volumeSlider != null && _volumeSlider.IsMouseCaptureWithin) ||
+                (_speedSlider != null && _speedSlider.IsMouseCaptureWithin) ||
                 _videoMouseDown)
             {
                 _fsIdleTimer.Start();
@@ -5697,7 +6054,7 @@ namespace VeloPlayer
                 _fsControlsWindow.SetControlsVisible(false, false);
             }
 
-            if (IsActive && _theaterHost != null && _theaterHost.IsVisible)
+            if (_isFullscreen && IsActive && _theaterHost != null && _theaterHost.IsVisible)
             {
                 try
                 {
@@ -5723,6 +6080,9 @@ namespace VeloPlayer
 
         private void ToggleFullscreen()
         {
+            if (_seekPreviewPopup != null) _seekPreviewPopup.IsOpen = false;
+            if (_seekBarInteraction != null) _seekBarInteraction.CancelDrag();
+
             if (!_isFullscreen)
             {
                 if (_viewMode != PlayerViewMode.Theater) SwitchViewMode(PlayerViewMode.Theater);
@@ -5748,17 +6108,6 @@ namespace VeloPlayer
                 _isFullscreen = true;
                 _fsPlaylistOpen = false;
                 _hasLastFsCursorPt = false;
-
-                // Detach bottom controls dock into the YouTube-style floating overlay window
-                EnsureFullscreenControlsWindow();
-                if (_theaterInnerGrid != null && _theaterControlsDock != null)
-                {
-                    _theaterInnerGrid.Children.Remove(_theaterControlsDock);
-                    _theaterControlsDock.Background = Brushes.Transparent;
-                    _theaterControlsDock.BorderThickness = new Thickness(0);
-                    _theaterControlsDock.Padding = new Thickness(24, 34, 24, 18);
-                    _fsControlsWindow.SetContent(_theaterControlsDock);
-                }
 
                 ApplyPlayerLayoutState();
 
@@ -5789,26 +6138,7 @@ namespace VeloPlayer
             else
             {
                 _isFullscreen = false;
-                _fsIdleTimer.Stop();
                 SetFsCursorHidden(false);
-
-                if (_fsControlsWindow != null)
-                {
-                    _fsControlsWindow.SetControlsVisible(false, true);
-                    _fsControlsWindow.ClearContent();
-                }
-
-                if (_theaterInnerGrid != null && _theaterControlsDock != null)
-                {
-                    _theaterControlsDock.Background = CreateBrush(14, 15, 18);
-                    _theaterControlsDock.BorderThickness = new Thickness(0, 1, 0, 0);
-                    _theaterControlsDock.Padding = new Thickness(12, 4, 12, 12);
-                    Grid.SetRow(_theaterControlsDock, 1);
-                    if (!_theaterInnerGrid.Children.Contains(_theaterControlsDock))
-                    {
-                        _theaterInnerGrid.Children.Add(_theaterControlsDock);
-                    }
-                }
 
                 WindowStyle = _preFsWindowStyle;
                 ResizeMode = _preFsResizeMode;
@@ -5827,13 +6157,15 @@ namespace VeloPlayer
                 EnableDarkTitleBar();
                 ClampWindowToWorkArea();
                 ApplyPlayerLayoutState();
+                UpdateLayout();
+                WakeFullscreenControls();
             }
             SyncHudPosition();
         }
 
         private void OnVideoPanelMouseMove(object sender, System.Windows.Forms.MouseEventArgs e)
         {
-            if (_isFullscreen)
+            if (_viewMode == PlayerViewMode.Theater)
             {
                 WakeFullscreenControls();
             }
@@ -6024,17 +6356,17 @@ namespace VeloPlayer
             {
                 e.Handled = true;
                 float pct = (k - Key.D0) * 0.1f;
-                _mainPlayer.Position = pct;
+                SeekToRatio(pct);
                 ShowToast(string.Format("{0}%", (int)(pct * 100)));
-                if (_isFullscreen) WakeFullscreenControls();
+                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
             else if (k >= Key.NumPad0 && k <= Key.NumPad9 && _hasActiveMedia && _mainPlayer != null)
             {
                 e.Handled = true;
                 float pct = (k - Key.NumPad0) * 0.1f;
-                _mainPlayer.Position = pct;
+                SeekToRatio(pct);
                 ShowToast(string.Format("{0}%", (int)(pct * 100)));
-                if (_isFullscreen) WakeFullscreenControls();
+                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
             else if (k == Key.Up && (_hasActiveMedia || _viewMode != PlayerViewMode.Library))
             {
@@ -6043,7 +6375,7 @@ namespace VeloPlayer
                 _volumeSlider.Value = Math.Min(125, _volumeSlider.Value + 5);
                 _settings.Save();
                 ShowToast(string.Format("Volume {0}%", (int)_volumeSlider.Value));
-                if (_isFullscreen) WakeFullscreenControls();
+                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
             else if (k == Key.Down && (_hasActiveMedia || _viewMode != PlayerViewMode.Library))
             {
@@ -6052,7 +6384,7 @@ namespace VeloPlayer
                 _volumeSlider.Value = Math.Max(0, _volumeSlider.Value - 5);
                 _settings.Save();
                 ShowToast(string.Format("Volume {0}%", (int)_volumeSlider.Value));
-                if (_isFullscreen) WakeFullscreenControls();
+                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
             else if (k == Key.M)
             {

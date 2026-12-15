@@ -8,6 +8,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace VeloPlayer
@@ -19,6 +20,19 @@ namespace VeloPlayer
         private readonly Border _toastBadge;
         private readonly TextBlock _toastText;
         private readonly DispatcherTimer _toastTimer;
+
+        private readonly Border _seekBackBadge;
+        private readonly TextBlock _seekBackText;
+        private readonly Border _seekFwdBadge;
+        private readonly TextBlock _seekFwdText;
+        private readonly DispatcherTimer _seekIndicatorTimer;
+        private int _seekAccumSeconds;
+        private int _seekAccumDir;
+        private DateTime _seekAccumLastUtc = DateTime.MinValue;
+
+        private readonly Border _playPauseBezel;
+        private readonly LucideIconControl _playPauseBezelIcon;
+        private readonly DispatcherTimer _playPauseTimer;
 
         public HudOverlayWindow()
         {
@@ -35,52 +49,79 @@ namespace VeloPlayer
             Grid root = new Grid();
             root.IsHitTestVisible = false;
 
+            // YouTube-style top-center 2x speed pill (yellow accent)
             _speedText = new TextBlock
             {
-                Text = "2x",
+                Text = "2x >>",
                 Foreground = WebplayerTheme.Accent,
-                FontFamily = WebplayerTheme.MonoFont,
-                FontSize = 16,
-                FontWeight = FontWeights.Medium
+                FontFamily = WebplayerTheme.BodyFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold
             };
 
             _speedBadge = new Border
             {
-                Background = WebplayerTheme.FreezeA(217, 11, 12, 14), // rgba(11,12,14,0.85)
+                Background = WebplayerTheme.FreezeA(205, 0, 0, 0),
                 BorderBrush = WebplayerTheme.Accent,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(11.2, 4.8, 11.2, 4.8), // 0.3rem 0.7rem
-                HorizontalAlignment = HorizontalAlignment.Right,
+                CornerRadius = new CornerRadius(18),
+                Padding = new Thickness(14, 6, 14, 6),
+                HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 16, 16, 0),
+                Margin = new Thickness(0, 18, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = _speedText
             };
 
+            // YouTube-style dark translucent toast pill (yellow accent)
             _toastText = new TextBlock
             {
                 Text = string.Empty,
-                Foreground = WebplayerTheme.Text,
+                Foreground = Brushes.White,
                 FontFamily = WebplayerTheme.BodyFont,
-                FontSize = 12.8, // 0.8rem
-                FontWeight = FontWeights.Normal
+                FontSize = 12.8,
+                FontWeight = FontWeights.Medium
             };
 
             _toastBadge = new Border
             {
-                Background = WebplayerTheme.FreezeA(230, 11, 12, 14), // rgba(11,12,14,0.9)
+                Background = WebplayerTheme.FreezeA(210, 0, 0, 0),
                 BorderBrush = WebplayerTheme.Accent,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8), // --radius-md
-                Padding = new Thickness(16, 7.2, 16, 7.2), // 0.45rem 1rem
-                HorizontalAlignment = HorizontalAlignment.Left,
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(14, 7, 14, 7),
+                HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(16, 16, 0, 0),
+                Margin = new Thickness(0, 18, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = _toastText
             };
 
+            // YouTube-style Left & Right Seek Indicators (triple directional arrows + seconds)
+            _seekBackBadge = BuildSeekIndicatorBadge(false, out _seekBackText);
+            _seekFwdBadge = BuildSeekIndicatorBadge(true, out _seekFwdText);
+
+            // YouTube-style Center Play/Pause Flash Bezel
+            _playPauseBezelIcon = new LucideIconControl(LucideIcon.Play, 26, true)
+            {
+                Foreground = Brushes.White
+            };
+            _playPauseBezel = new Border
+            {
+                Width = 64,
+                Height = 64,
+                CornerRadius = new CornerRadius(32),
+                Background = WebplayerTheme.FreezeA(172, 0, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed,
+                Opacity = 0.0,
+                Child = _playPauseBezelIcon
+            };
+
+            root.Children.Add(_seekBackBadge);
+            root.Children.Add(_seekFwdBadge);
+            root.Children.Add(_playPauseBezel);
             root.Children.Add(_speedBadge);
             root.Children.Add(_toastBadge);
             Content = root;
@@ -91,6 +132,23 @@ namespace VeloPlayer
             {
                 _toastTimer.Stop();
                 _toastBadge.Visibility = Visibility.Collapsed;
+            };
+
+            _seekIndicatorTimer = new DispatcherTimer();
+            _seekIndicatorTimer.Interval = TimeSpan.FromMilliseconds(750);
+            _seekIndicatorTimer.Tick += delegate
+            {
+                _seekIndicatorTimer.Stop();
+                FadeOutAndCollapse(_seekBackBadge, 200);
+                FadeOutAndCollapse(_seekFwdBadge, 200);
+            };
+
+            _playPauseTimer = new DispatcherTimer();
+            _playPauseTimer.Interval = TimeSpan.FromMilliseconds(320);
+            _playPauseTimer.Tick += delegate
+            {
+                _playPauseTimer.Stop();
+                FadeOutAndCollapse(_playPauseBezel, 220);
             };
 
             SourceInitialized += delegate
@@ -104,11 +162,149 @@ namespace VeloPlayer
             };
         }
 
+        private static Border BuildSeekIndicatorBadge(bool forward, out TextBlock secText)
+        {
+            StackPanel arrowRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+
+            double[] opacities = forward ? new double[] { 0.42, 0.72, 1.0 } : new double[] { 1.0, 0.72, 0.42 };
+            Geometry arrowGeo = Geometry.Parse(forward ? "M0,0 L7.5,5.5 L0,11 Z" : "M7.5,0 L0,5.5 L7.5,11 Z");
+            arrowGeo.Freeze();
+
+            for (int i = 0; i < 3; i++)
+            {
+                Path p = new Path
+                {
+                    Data = arrowGeo,
+                    Fill = WebplayerTheme.Accent,
+                    Opacity = opacities[i],
+                    Width = 8,
+                    Height = 11,
+                    Stretch = Stretch.Uniform,
+                    Margin = new Thickness(i == 0 ? 0 : 3, 0, 0, 0)
+                };
+                arrowRow.Children.Add(p);
+            }
+
+            secText = new TextBlock
+            {
+                Text = "5 seconds",
+                Foreground = Brushes.White,
+                FontFamily = WebplayerTheme.BodyFont,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+
+            StackPanel stack = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            stack.Children.Add(arrowRow);
+            stack.Children.Add(secText);
+
+            return new Border
+            {
+                Background = WebplayerTheme.FreezeA(196, 0, 0, 0),
+                BorderBrush = WebplayerTheme.FreezeA(115, 232, 163, 61),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(42),
+                MinWidth = 96,
+                Padding = new Thickness(18, 12, 18, 12),
+                HorizontalAlignment = forward ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = forward ? new Thickness(0, 0, 44, 0) : new Thickness(44, 0, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Opacity = 0.0,
+                Child = stack
+            };
+        }
+
+        private static void FadeInBadge(Border badge)
+        {
+            badge.BeginAnimation(UIElement.OpacityProperty, null);
+            badge.Visibility = Visibility.Visible;
+            DoubleAnimation anim = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(70));
+            badge.BeginAnimation(UIElement.OpacityProperty, anim);
+        }
+
+        private static void FadeOutAndCollapse(Border badge, int durationMs)
+        {
+            if (badge.Visibility != Visibility.Visible) return;
+            DoubleAnimation anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(durationMs));
+            anim.Completed += delegate
+            {
+                if (badge.Opacity <= 0.05)
+                {
+                    badge.Visibility = Visibility.Collapsed;
+                }
+            };
+            badge.BeginAnimation(UIElement.OpacityProperty, anim);
+        }
+
+        public void ShowSeekIndicator(int deltaSeconds)
+        {
+            if (deltaSeconds == 0) return;
+            int dir = deltaSeconds > 0 ? 1 : -1;
+            int absDelta = Math.Abs(deltaSeconds);
+            DateTime now = DateTime.UtcNow;
+
+            if (_seekAccumDir == dir && (now - _seekAccumLastUtc).TotalMilliseconds <= 850)
+            {
+                _seekAccumSeconds += absDelta;
+            }
+            else
+            {
+                _seekAccumDir = dir;
+                _seekAccumSeconds = absDelta;
+            }
+            _seekAccumLastUtc = now;
+
+            bool compact = Width > 0 && Width < 460;
+            string label = compact
+                ? string.Format("{0}s", _seekAccumSeconds)
+                : string.Format("{0} {1}", _seekAccumSeconds, _seekAccumSeconds == 1 ? "second" : "seconds");
+
+            if (dir < 0)
+            {
+                _seekFwdBadge.BeginAnimation(UIElement.OpacityProperty, null);
+                _seekFwdBadge.Visibility = Visibility.Collapsed;
+                _seekBackBadge.Margin = compact ? new Thickness(14, 0, 0, 0) : new Thickness(48, 0, 0, 0);
+                _seekBackText.Text = label;
+                FadeInBadge(_seekBackBadge);
+            }
+            else
+            {
+                _seekBackBadge.BeginAnimation(UIElement.OpacityProperty, null);
+                _seekBackBadge.Visibility = Visibility.Collapsed;
+                _seekFwdBadge.Margin = compact ? new Thickness(0, 0, 14, 0) : new Thickness(0, 0, 48, 0);
+                _seekFwdText.Text = label;
+                FadeInBadge(_seekFwdBadge);
+            }
+
+            _seekIndicatorTimer.Stop();
+            _seekIndicatorTimer.Start();
+        }
+
+        public void ShowPlayPauseIndicator(bool isPlaying)
+        {
+            if (Width > 0 && Width < 280) return;
+            _playPauseBezelIcon.Kind = isPlaying ? LucideIcon.Play : LucideIcon.Pause;
+            FadeInBadge(_playPauseBezel);
+            _playPauseTimer.Stop();
+            _playPauseTimer.Start();
+        }
+
         public void Set2xBadge(bool active, string keyHint)
         {
             if (active)
             {
-                _speedText.Text = string.IsNullOrEmpty(keyHint) ? "2.0x  >>" : string.Format("2.0x  >>  ({0})", keyHint);
+                _speedText.Text = string.IsNullOrEmpty(keyHint) ? "2x  >>" : string.Format("2x  >>  ({0})", keyHint);
                 _speedBadge.Visibility = Visibility.Visible;
             }
             else
@@ -174,9 +370,9 @@ namespace VeloPlayer
         private readonly Button _muteBtn;
         private readonly LucideIconControl _muteIcon;
         private readonly Slider _seekSlider;
+        private readonly SeekBarInteraction _seekInteraction;
         private readonly DispatcherTimer _hideDelayTimer;
 
-        private bool _updatingSlider;
         private bool _isHoverVisible;
         private bool _isDragging;
         private Point _lastDragScreenPt;
@@ -343,16 +539,19 @@ namespace VeloPlayer
                 Value = 0,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(6, 0, 2, 0),
-                IsMoveToPointEnabled = true,
                 Cursor = Cursors.Hand
             };
-            _seekSlider.PreviewMouseLeftButtonUp += delegate
-            {
-                if (!_updatingSlider && SeekRequested != null)
+            _seekInteraction = new SeekBarInteraction(
+                _seekSlider,
+                delegate { return true; },
+                null,
+                delegate(double ratio)
                 {
-                    SeekRequested(_seekSlider.Value / 1000.0);
-                }
-            };
+                    if (SeekRequested != null)
+                    {
+                        SeekRequested(ratio);
+                    }
+                });
             Grid.SetColumn(_seekSlider, 2);
 
             botGrid.Children.Add(_playPauseBtn);
@@ -400,16 +599,9 @@ namespace VeloPlayer
 
         public void UpdateProgress(float pos, bool isPlaying)
         {
-            _updatingSlider = true;
-            try
-            {
-                _seekSlider.Value = Math.Max(0, Math.Min(1000, pos * 1000.0));
-                _playPauseIcon.Kind = isPlaying ? LucideIcon.Pause : LucideIcon.Play;
-            }
-            finally
-            {
-                _updatingSlider = false;
-            }
+            _playPauseIcon.Kind = isPlaying ? LucideIcon.Pause : LucideIcon.Play;
+            if (_seekInteraction != null && _seekInteraction.IsDragging) return;
+            _seekSlider.Value = Math.Max(0, Math.Min(1000, pos * 1000.0));
         }
 
         public void SyncAndUpdateHover(FrameworkElement target, Window ownerWindow, bool allowShow)
@@ -417,6 +609,7 @@ namespace VeloPlayer
             if (!allowShow || target == null || ownerWindow == null || !target.IsVisible || !ownerWindow.IsVisible || ownerWindow.WindowState == WindowState.Minimized)
             {
                 _isDragging = false;
+                if (_seekInteraction != null) _seekInteraction.CancelDrag();
                 SetHovered(false, true);
                 return;
             }
@@ -441,7 +634,7 @@ namespace VeloPlayer
                 Width = w;
                 Height = h;
 
-                bool hovered = _isDragging;
+                bool hovered = _isDragging || (_seekInteraction != null && _seekInteraction.IsDragging);
                 if (!hovered)
                 {
                     NativeMethods.POINT pt;
@@ -722,6 +915,8 @@ namespace VeloPlayer
 
     public sealed class FullscreenControlsOverlayWindow : Window
     {
+        private static readonly uint CurrentProcessId = (uint)Process.GetCurrentProcess().Id;
+
         private readonly Border _gradientContainer;
         private readonly DispatcherTimer _hideDelayTimer;
         private bool _isControlsVisible;
@@ -752,9 +947,9 @@ namespace VeloPlayer
                 Background = new LinearGradientBrush(
                     new GradientStopCollection
                     {
-                        new GradientStop(Color.FromArgb(0, 11, 12, 14), 0.0),
-                        new GradientStop(Color.FromArgb(190, 11, 12, 14), 0.32),
-                        new GradientStop(Color.FromArgb(242, 11, 12, 14), 1.0)
+                        new GradientStop(Color.FromArgb(0, 0, 0, 0), 0.0),
+                        new GradientStop(Color.FromArgb(140, 0, 0, 0), 0.42),
+                        new GradientStop(Color.FromArgb(228, 0, 0, 0), 1.0)
                     },
                     new Point(0.5, 0.0),
                     new Point(0.5, 1.0))
@@ -795,8 +990,16 @@ namespace VeloPlayer
             if (!IsVisible) return false;
             NativeMethods.POINT pt;
             if (!NativeMethods.GetCursorPos(out pt)) return false;
-            return pt.X >= _lastScreenLeft && pt.X <= _lastScreenRight &&
-                   pt.Y >= _lastScreenTop && pt.Y <= _lastScreenBottom;
+            if (pt.X < _lastScreenLeft || pt.X > _lastScreenRight ||
+                pt.Y < _lastScreenTop || pt.Y > _lastScreenBottom)
+            {
+                return false;
+            }
+            IntPtr hitHwnd = NativeMethods.WindowFromPoint(pt);
+            if (hitHwnd == IntPtr.Zero) return false;
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hitHwnd, out pid);
+            return pid == CurrentProcessId;
         }
 
         public void SyncToHost(FrameworkElement target, Window ownerWindow)
