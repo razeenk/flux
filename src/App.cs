@@ -122,13 +122,21 @@ namespace VeloPlayer
                             <Setter.Value>
                                 <ControlTemplate TargetType='{x:Type Slider}'>
                                     <Grid VerticalAlignment='Center' Background='Transparent' MinHeight='18'>
-                                        <Border Height='4' CornerRadius='2' Background='#33FFFFFF' VerticalAlignment='Center'/>
+                                        <Border x:Name='TrackBg' Height='3' CornerRadius='1.5' Background='#4DFFFFFF' VerticalAlignment='Center'/>
                                         <Track x:Name='PART_Track'>
                                             <Track.DecreaseRepeatButton>
                                                 <RepeatButton Command='{x:Static Slider.DecreaseLarge}'>
                                                     <RepeatButton.Template>
                                                         <ControlTemplate TargetType='{x:Type RepeatButton}'>
-                                                            <Border Height='4' CornerRadius='2' Background='#E8A33D' VerticalAlignment='Center'/>
+                                                            <Grid Height='18' Background='Transparent'>
+                                                                <Border x:Name='FillBar' Height='3' CornerRadius='1.5' Background='#E8A33D' VerticalAlignment='Center'/>
+                                                            </Grid>
+                                                            <ControlTemplate.Triggers>
+                                                                <DataTrigger Binding='{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType={x:Type Slider}}}' Value='True'>
+                                                                    <Setter TargetName='FillBar' Property='Height' Value='5'/>
+                                                                    <Setter TargetName='FillBar' Property='CornerRadius' Value='2.5'/>
+                                                                </DataTrigger>
+                                                            </ControlTemplate.Triggers>
                                                         </ControlTemplate>
                                                     </RepeatButton.Template>
                                                 </RepeatButton>
@@ -137,7 +145,7 @@ namespace VeloPlayer
                                                 <RepeatButton Command='{x:Static Slider.IncreaseLarge}'>
                                                     <RepeatButton.Template>
                                                         <ControlTemplate TargetType='{x:Type RepeatButton}'>
-                                                            <Border Height='14' Background='Transparent'/>
+                                                            <Border Height='18' Background='Transparent'/>
                                                         </ControlTemplate>
                                                     </RepeatButton.Template>
                                                 </RepeatButton>
@@ -146,13 +154,15 @@ namespace VeloPlayer
                                                 <Thumb Cursor='Hand'>
                                                     <Thumb.Template>
                                                         <ControlTemplate TargetType='{x:Type Thumb}'>
-                                                            <Border x:Name='Dot' Width='12' Height='12' CornerRadius='6' Background='#E8A33D'/>
+                                                            <Grid Width='14' Height='14' Background='Transparent'>
+                                                                <Border x:Name='Dot' Width='10' Height='10' CornerRadius='5' Background='#E8A33D' HorizontalAlignment='Center' VerticalAlignment='Center'/>
+                                                            </Grid>
                                                             <ControlTemplate.Triggers>
-                                                                <Trigger Property='IsMouseOver' Value='True'>
+                                                                <DataTrigger Binding='{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType={x:Type Slider}}}' Value='True'>
                                                                     <Setter TargetName='Dot' Property='Width' Value='14'/>
                                                                     <Setter TargetName='Dot' Property='Height' Value='14'/>
                                                                     <Setter TargetName='Dot' Property='CornerRadius' Value='7'/>
-                                                                </Trigger>
+                                                                </DataTrigger>
                                                             </ControlTemplate.Triggers>
                                                         </ControlTemplate>
                                                     </Thumb.Template>
@@ -160,6 +170,12 @@ namespace VeloPlayer
                                             </Track.Thumb>
                                         </Track>
                                     </Grid>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property='IsMouseOver' Value='True'>
+                                            <Setter TargetName='TrackBg' Property='Height' Value='5'/>
+                                            <Setter TargetName='TrackBg' Property='CornerRadius' Value='2.5'/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </Setter.Value>
                         </Setter>

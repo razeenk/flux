@@ -3,6 +3,9 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -293,6 +296,7 @@ namespace VeloPlayer
         private string _loadedPath;
         private long _pendingSeekMs = -1;
         private long _lastSeekMs = -1;
+        private volatile bool _hasFirstFrame;
 
         public WriteableBitmap PreviewBitmap { get; private set; }
 
@@ -311,8 +315,8 @@ namespace VeloPlayer
             _unlockCb = OnUnlock;
             _displayCb = OnDisplay;
 
-            _seekTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
-            _seekTimer.Interval = TimeSpan.FromMilliseconds(95);
+            _seekTimer = new DispatcherTimer(DispatcherPriority.Normal, _dispatcher);
+            _seekTimer.Interval = TimeSpan.FromMilliseconds(75);
             _seekTimer.Tick += OnSeekTimerTick;
         }
 
@@ -330,6 +334,21 @@ namespace VeloPlayer
             finally
             {
                 Marshal.FreeHGlobal(chroma);
+            }
+        }
+
+        private void ClearPreviewBitmap()
+        {
+            lock (_bufLock)
+            {
+                Array.Clear(_managedBuffer, 0, _managedBuffer.Length);
+            }
+            try
+            {
+                PreviewBitmap.WritePixels(new Int32Rect(0, 0, Width, Height), _managedBuffer, Stride, 0);
+            }
+            catch
+            {
             }
         }
 
@@ -353,6 +372,7 @@ namespace VeloPlayer
 
             _loadedPath = filePath;
             _lastSeekMs = -1;
+            _hasFirstFrame = false;
             LibVlcNative.libvlc_media_player_set_media(_mp, _media);
             LibVlcNative.libvlc_media_player_play(_mp);
         }
@@ -361,7 +381,7 @@ namespace VeloPlayer
         {
             if (_disposed) return;
             PrepareMedia(filePath);
-            _pendingSeekMs = targetMs;
+            _pendingSeekMs = Math.Max(0, targetMs);
             if (!_seekTimer.IsEnabled)
             {
                 _seekTimer.Start();
@@ -377,7 +397,20 @@ namespace VeloPlayer
             }
 
             LibVlcState state = (LibVlcState)LibVlcNative.libvlc_media_player_get_state(_mp);
-            if (state == LibVlcState.Opening || state == LibVlcState.Buffering)
+            if (state == LibVlcState.Error)
+            {
+                _seekTimer.Stop();
+                return;
+            }
+            if (state == LibVlcState.Ended || state == LibVlcState.Stopped)
+            {
+                _hasFirstFrame = false;
+                _lastSeekMs = -1;
+                LibVlcNative.libvlc_media_player_stop(_mp);
+                LibVlcNative.libvlc_media_player_play(_mp);
+                return;
+            }
+            if (state == LibVlcState.Opening || state == LibVlcState.Buffering || !_hasFirstFrame)
             {
                 return;
             }
@@ -387,11 +420,19 @@ namespace VeloPlayer
                 LibVlcNative.libvlc_media_player_set_pause(_mp, 1);
             }
 
-            if (Math.Abs(_pendingSeekMs - _lastSeekMs) >= 350 || _lastSeekMs < 0)
+            long target = _pendingSeekMs;
+            long len = LibVlcNative.libvlc_media_player_get_length(_mp);
+            if (len > 300 && target > len - 250)
             {
-                _lastSeekMs = _pendingSeekMs;
-                LibVlcNative.libvlc_media_player_set_time(_mp, _pendingSeekMs);
+                target = len - 250;
             }
+
+            if (target != _lastSeekMs)
+            {
+                _lastSeekMs = target;
+                LibVlcNative.libvlc_media_player_set_time(_mp, target);
+            }
+
             _seekTimer.Stop();
         }
 
@@ -409,6 +450,7 @@ namespace VeloPlayer
             _pendingSeekMs = -1;
             _lastSeekMs = -1;
             _loadedPath = null;
+            _hasFirstFrame = false;
 
             if (_mp != IntPtr.Zero)
             {
@@ -420,6 +462,7 @@ namespace VeloPlayer
                 LibVlcNative.libvlc_media_release(_media);
                 _media = IntPtr.Zero;
             }
+            ClearPreviewBitmap();
         }
 
         private IntPtr OnLock(IntPtr opaque, IntPtr planes)
@@ -435,6 +478,7 @@ namespace VeloPlayer
         private void OnDisplay(IntPtr opaque, IntPtr picture)
         {
             if (_disposed || _loadedPath == null) return;
+            _hasFirstFrame = true;
             lock (_bufLock)
             {
                 Marshal.Copy(_nativeBuffer, _managedBuffer, 0, _managedBuffer.Length);
@@ -483,6 +527,143 @@ namespace VeloPlayer
                 Marshal.FreeHGlobal(_nativeBuffer);
                 _nativeBuffer = IntPtr.Zero;
             }
+        }
+    }
+
+    /// <summary>
+    /// Provides smooth click-anywhere-to-seek and drag-to-scrub behavior on a WPF Slider
+    /// without interference from RepeatButton stepping or timer updates during drag.
+    /// </summary>
+    public sealed class SeekBarInteraction
+    {
+        private readonly Slider _slider;
+        private readonly Func<bool> _canSeek;
+        private readonly Action<double> _onScrubChanged;
+        private readonly Action<double> _onSeekCommitted;
+        private double _grabOffset;
+
+        public bool IsDragging { get; private set; }
+
+        public SeekBarInteraction(
+            Slider slider,
+            Func<bool> canSeek,
+            Action<double> onScrubChanged,
+            Action<double> onSeekCommitted)
+        {
+            _slider = slider;
+            _canSeek = canSeek;
+            _onScrubChanged = onScrubChanged;
+            _onSeekCommitted = onSeekCommitted;
+
+            _slider.Focusable = false;
+            _slider.PreviewMouseLeftButtonDown += OnPreviewMouseLeftButtonDown;
+            _slider.PreviewMouseMove += OnPreviewMouseMove;
+            _slider.PreviewMouseLeftButtonUp += OnPreviewMouseLeftButtonUp;
+            _slider.LostMouseCapture += OnLostMouseCapture;
+        }
+
+        public void CancelDrag()
+        {
+            if (!IsDragging) return;
+            IsDragging = false;
+            if (_slider.IsMouseCaptured)
+            {
+                _slider.ReleaseMouseCapture();
+            }
+        }
+
+        public static double GetRatioFromSlider(Slider slider, Point ptOnSlider)
+        {
+            if (slider == null || slider.ActualWidth <= 0) return 0.0;
+            Track track = slider.Template != null ? slider.Template.FindName("PART_Track", slider) as Track : null;
+            double thumbW = (track != null && track.Thumb != null && track.Thumb.ActualWidth > 0)
+                ? track.Thumb.ActualWidth
+                : 0.0;
+            double usableW = slider.ActualWidth - thumbW;
+            if (usableW <= 1.0)
+            {
+                return Math.Max(0.0, Math.Min(1.0, ptOnSlider.X / slider.ActualWidth));
+            }
+            double x = ptOnSlider.X - (thumbW * 0.5);
+            return Math.Max(0.0, Math.Min(1.0, x / usableW));
+        }
+
+        private double ApplySliderRatio(double ratio)
+        {
+            double clamped = Math.Max(0.0, Math.Min(1.0, ratio));
+            double range = _slider.Maximum - _slider.Minimum;
+            _slider.Value = _slider.Minimum + (clamped * range);
+            return clamped;
+        }
+
+        private void OnPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton != MouseButton.Left) return;
+            if (_canSeek != null && !_canSeek())
+            {
+                e.Handled = true;
+                return;
+            }
+
+            Point pt = e.GetPosition(_slider);
+            _grabOffset = 0.0;
+            Track track = _slider.Template != null ? _slider.Template.FindName("PART_Track", _slider) as Track : null;
+            if (track != null && track.Thumb != null && track.Thumb.IsMouseOver)
+            {
+                double thumbW = track.Thumb.ActualWidth;
+                double usableW = _slider.ActualWidth - thumbW;
+                double range = _slider.Maximum - _slider.Minimum;
+                if (usableW > 1.0 && range > 0.0)
+                {
+                    double curRatio = Math.Max(0.0, Math.Min(1.0, (_slider.Value - _slider.Minimum) / range));
+                    double thumbCenterX = (curRatio * usableW) + (thumbW * 0.5);
+                    _grabOffset = pt.X - thumbCenterX;
+                }
+            }
+
+            IsDragging = true;
+            double ratio = ApplySliderRatio(GetRatioFromSlider(_slider, new Point(pt.X - _grabOffset, pt.Y)));
+            _slider.CaptureMouse();
+            e.Handled = true;
+
+            if (_onScrubChanged != null) _onScrubChanged(ratio);
+        }
+
+        private void OnPreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!IsDragging) return;
+            Point pt = e.GetPosition(_slider);
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                CommitDrag(pt);
+                return;
+            }
+
+            double ratio = ApplySliderRatio(GetRatioFromSlider(_slider, new Point(pt.X - _grabOffset, pt.Y)));
+            if (_onScrubChanged != null) _onScrubChanged(ratio);
+        }
+
+        private void OnPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!IsDragging) return;
+            CommitDrag(e.GetPosition(_slider));
+            e.Handled = true;
+        }
+
+        private void CommitDrag(Point pt)
+        {
+            double ratio = ApplySliderRatio(GetRatioFromSlider(_slider, new Point(pt.X - _grabOffset, pt.Y)));
+            IsDragging = false;
+            if (_slider.IsMouseCaptured)
+            {
+                _slider.ReleaseMouseCapture();
+            }
+            if (_onSeekCommitted != null) _onSeekCommitted(ratio);
+        }
+
+        private void OnLostMouseCapture(object sender, MouseEventArgs e)
+        {
+            IsDragging = false;
         }
     }
 }
