@@ -45,6 +45,7 @@ namespace VeloPlayer
         private volatile bool _vlcInitStarted;
         private int _scanGeneration;
         private readonly ThumbnailService _thumbService;
+        private readonly MusicMetadataService _musicMetaService;
         private readonly TmdbService _tmdbService;
         private HoverPlaybackController _hoverController;
         private SeekPreviewController _seekPreviewController;
@@ -63,6 +64,22 @@ namespace VeloPlayer
         private readonly Dictionary<string, VideoItem> _videoCache = new Dictionary<string, VideoItem>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _thumbEnqueuedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly ObservableCollection<QueueEntry> _queueEntries = new ObservableCollection<QueueEntry>();
+        private readonly ObservableCollection<AudioTrackItem> _allAudioTracks = new ObservableCollection<AudioTrackItem>();
+        private readonly ObservableCollection<AudioTrackItem> _filteredAudioTracks = new ObservableCollection<AudioTrackItem>();
+        private readonly Dictionary<string, AudioTrackItem> _audioTrackCache = new Dictionary<string, AudioTrackItem>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _audioMetaEnqueuedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly ObservableCollection<AudioQueueEntry> _audioQueueEntries = new ObservableCollection<AudioQueueEntry>();
+        private readonly List<FileSystemWatcher> _musicWatchers = new List<FileSystemWatcher>();
+        private int _audioScanGeneration;
+        private int _audioWatcherGeneration;
+        private bool _musicInitialized;
+        private bool _isMusicPageOpen;
+        private bool _isMusicFullscreen;
+        private bool _isAudioMediaActive;
+        private AudioQueueEntry _currentAudioEntry;
+        private AudioTrackItem _currentAudioTrack;
+        private float _audioPlaybackRate = 1.0f;
+        private DateTime _ignoreAudioEndedUntilUtc = DateTime.MinValue;
         private readonly CardLayoutMetrics _cardMetrics = new CardLayoutMetrics();
 
         private System.Windows.Forms.Panel _videoPanel;
@@ -83,10 +100,13 @@ namespace VeloPlayer
         private TranslateTransform _floatingRailTransform;
         private bool? _isRailExpanded;
         private Button _railHomeBtn;
+        private Button _railMusicBtn;
         private Button _railFavBtn;
         private Button _railLibraryBtn;
         private Button _railSettingsBtn;
         private Grid _homeMainArea;
+        private MusicPlayerView _musicPage;
+        private MusicMiniBar _musicMiniBar;
         private Grid _libraryPage;
         private Grid _tmdbBackdropGrid;
         private Image _tmdbBackdropImage;
@@ -162,6 +182,7 @@ namespace VeloPlayer
         private Border _settingsOverlay;
         private TextBox _tmdbApiKeyBox;
         private StackPanel _settingsSourcesList;
+        private StackPanel _settingsMusicSourcesList;
         private Button _hotkey2xBtn;
         private CheckBox _autoHideNavChk;
         private CheckBox _inAppPipChk;
@@ -255,6 +276,7 @@ namespace VeloPlayer
             };
 
             _thumbService = new ThumbnailService(Dispatcher);
+            _musicMetaService = new MusicMetadataService(Dispatcher);
             _tmdbService = new TmdbService(Dispatcher);
 
             BuildUi();
@@ -859,11 +881,18 @@ namespace VeloPlayer
                 ShowHomePage(false);
             };
 
+            _railMusicBtn = CreateRailIconButton(LucideIcon.Music, "Music");
+            _railMusicBtn.Margin = new Thickness(0, 24, 0, 0);
+            _railMusicBtn.Click += delegate
+            {
+                ShowMusicPage();
+            };
+
             _railFavBtn = CreateRailIconButton(LucideIcon.Star, "Favorites");
             _railFavBtn.Margin = new Thickness(0, 24, 0, 0); // gap: 1.5rem
             _railFavBtn.Click += delegate
             {
-                ShowHomePage(!_isLibraryPageOpen && _showFavoritesOnly ? false : true);
+                ShowHomePage(!_isLibraryPageOpen && !_isMusicPageOpen && _showFavoritesOnly ? false : true);
             };
 
             _railLibraryBtn = CreateRailIconButton(LucideIcon.ListVideo, "Playlist / Library");
@@ -881,6 +910,7 @@ namespace VeloPlayer
             };
 
             railStack.Children.Add(_railHomeBtn);
+            railStack.Children.Add(_railMusicBtn);
             railStack.Children.Add(_railFavBtn);
             railStack.Children.Add(_railLibraryBtn);
             railStack.Children.Add(_railSettingsBtn);
@@ -888,6 +918,15 @@ namespace VeloPlayer
 
             _floatingNavWrapper.Children.Add(_floatingBackPill);
             _floatingNavWrapper.Children.Add(_floatingNavRail);
+
+            _musicMiniBar = new MusicMiniBar();
+            _musicMiniBar.OpenMusicRequested += delegate { ShowMusicPage(); };
+            _musicMiniBar.TogglePlayPauseRequested += delegate { TogglePlayPause(); };
+            _musicMiniBar.PrevRequested += delegate { PlayPreviousAudioInQueue(); };
+            _musicMiniBar.NextRequested += delegate { PlayNextAudioInQueue(false); };
+            _musicMiniBar.CloseRequested += delegate { StopAndClearAudioPlayback(); };
+            _musicMiniBar.SeekRequested += delegate(double ratio) { SeekToRatio(ratio); };
+            _homeView.Children.Add(_musicMiniBar);
 
             _homeView.Children.Add(_floatingNavWrapper);
         }
@@ -959,29 +998,212 @@ namespace VeloPlayer
             _libraryPage.Children.Add(_libraryPageScroll);
         }
 
+        private void EnsureMusicPageBuilt()
+        {
+            if (_musicPage != null) return;
+            _musicPage = new MusicPlayerView(
+                _filteredAudioTracks,
+                _audioQueueEntries,
+                _settings.MusicSort,
+                _settings.Volume,
+                _settings.Muted);
+            _musicPage.PlayTrackRequested += delegate(AudioTrackItem t) { PlayAudioTrack(t); };
+            _musicPage.AddToQueueRequested += delegate(AudioTrackItem t, bool playNext) { AddAudioToQueue(t, playNext); };
+            _musicPage.ToggleFavoriteRequested += delegate(AudioTrackItem t) { ToggleAudioFavorite(t); };
+            _musicPage.PlayQueueEntryRequested += delegate(AudioQueueEntry e) { PlayAudioQueueEntry(e); };
+            _musicPage.MoveQueueEntryRequested += delegate(AudioQueueEntry e, int delta) { MoveAudioQueueEntry(e, delta); };
+            _musicPage.RemoveQueueEntryRequested += delegate(AudioQueueEntry e) { RemoveAudioQueueEntry(e); };
+            _musicPage.ClearQueueRequested += delegate { ClearAudioQueue(); };
+            _musicPage.TogglePlayPauseRequested += delegate { TogglePlayPause(); };
+            _musicPage.NextRequested += delegate { PlayNextAudioInQueue(false); };
+            _musicPage.PrevRequested += delegate { PlayPreviousAudioInQueue(); };
+            _musicPage.SeekCommitted += delegate(double ratio) { SeekToRatio(ratio); };
+            _musicPage.VolumeChanged += delegate(int vol)
+            {
+                _settings.Volume = vol;
+                if (_mainPlayer != null) _mainPlayer.Volume = vol;
+                if (_volumeSlider != null && Math.Abs(_volumeSlider.Value - vol) > 0.5)
+                {
+                    _volumeSlider.Value = vol;
+                }
+            };
+            _musicPage.VolumeChangeCommitted += delegate { _settings.Save(); };
+            _musicPage.MuteToggled += delegate { ToggleMute(); };
+            _musicPage.ShuffleToggled += delegate { ToggleShuffleMode(); };
+            _musicPage.LoopCycled += delegate { CycleLoopMode(); };
+            _musicPage.SpeedChanged += delegate(float rate)
+            {
+                _audioPlaybackRate = rate;
+                if (_isAudioMediaActive && _mainPlayer != null)
+                {
+                    _mainPlayer.Rate = rate;
+                }
+                ShowToast(string.Format("Speed {0:0.##}x", rate));
+            };
+            _musicPage.AddMusicFolderRequested += delegate { PromptAddMusicFolder(); };
+            _musicPage.FilterOrSortChanged += delegate
+            {
+                if (_musicPage != null && _settings.MusicSort != _musicPage.SortMode)
+                {
+                    _settings.MusicSort = _musicPage.SortMode;
+                    _settings.Save();
+                }
+                ApplyAudioFilterAndSort();
+            };
+            _musicPage.FullscreenToggleRequested += delegate { ToggleMusicFullscreen(); };
+
+            int idx = _homeView.Children.IndexOf(_homeMainArea);
+            _homeView.Children.Insert(idx >= 0 ? idx + 1 : _homeView.Children.Count, _musicPage);
+        }
+
+        private void ToggleMusicFullscreen()
+        {
+            EnsureMusicPageBuilt();
+            if (!_isMusicFullscreen)
+            {
+                if (!_isMusicPageOpen) ShowMusicPage();
+                if (_isFullscreen) ToggleFullscreen();
+
+                _preFsWindowState = WindowState;
+                _preFsWindowStyle = WindowStyle;
+                _preFsResizeMode = ResizeMode;
+                if (WindowState == WindowState.Normal)
+                {
+                    _preFsLeft = Left;
+                    _preFsTop = Top;
+                    _preFsWidth = Width;
+                    _preFsHeight = Height;
+                }
+                else
+                {
+                    _preFsLeft = RestoreBounds.Left;
+                    _preFsTop = RestoreBounds.Top;
+                    _preFsWidth = RestoreBounds.Width;
+                    _preFsHeight = RestoreBounds.Height;
+                }
+
+                _isMusicFullscreen = true;
+                if (_homeHeader != null) _homeHeader.Visibility = Visibility.Collapsed;
+                if (_floatingNavWrapper != null) _floatingNavWrapper.Visibility = Visibility.Collapsed;
+                if (_navHoverZone != null) _navHoverZone.Visibility = Visibility.Collapsed;
+                if (_musicMiniBar != null) _musicMiniBar.Visibility = Visibility.Collapsed;
+                _musicPage.SetCoverFullscreen(true);
+
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                System.Windows.Forms.Screen screen = hwnd != IntPtr.Zero
+                    ? System.Windows.Forms.Screen.FromHandle(hwnd)
+                    : System.Windows.Forms.Screen.PrimaryScreen;
+                System.Drawing.Rectangle bounds = screen.Bounds;
+                PresentationSource src = PresentationSource.FromVisual(this);
+                double dpiX = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformToDevice.M11 : 1.0;
+                double dpiY = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformToDevice.M22 : 1.0;
+
+                if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal;
+                WindowStyle = WindowStyle.None;
+                ResizeMode = ResizeMode.NoResize;
+                WindowState = WindowState.Normal;
+                Left = bounds.Left / dpiX;
+                Top = bounds.Top / dpiY;
+                Width = bounds.Width / dpiX;
+                Height = bounds.Height / dpiY;
+                UpdateLayout();
+            }
+            else
+            {
+                _isMusicFullscreen = false;
+                WindowStyle = _preFsWindowStyle;
+                ResizeMode = _preFsResizeMode;
+                if (_preFsWindowState == WindowState.Maximized)
+                {
+                    WindowState = WindowState.Maximized;
+                }
+                else
+                {
+                    WindowState = WindowState.Normal;
+                    Left = _preFsLeft;
+                    Top = _preFsTop;
+                    Width = _preFsWidth;
+                    Height = _preFsHeight;
+                }
+                EnableDarkTitleBar();
+                ClampWindowToWorkArea();
+
+                if (_homeHeader != null) _homeHeader.Visibility = Visibility.Visible;
+                if (_floatingNavWrapper != null) _floatingNavWrapper.Visibility = Visibility.Visible;
+                if (_navHoverZone != null) _navHoverZone.Visibility = _settings.AutoHideNav ? Visibility.Visible : Visibility.Collapsed;
+                if (_musicPage != null) _musicPage.SetCoverFullscreen(false);
+                UpdateMusicMiniBarVisibility();
+                UpdateLayout();
+            }
+        }
+
         private void ShowHomePage(bool favoritesOnly)
         {
+            if (_isMusicFullscreen) ToggleMusicFullscreen();
             _isLibraryPageOpen = false;
+            _isMusicPageOpen = false;
             _isSeriesPageActive = false;
             _showFavoritesOnly = favoritesOnly;
             foreach (VideoItem v in _videoCache.Values) v.UseTmdbDisplay = false;
             if (_tmdbBackdropGrid != null) _tmdbBackdropGrid.Visibility = Visibility.Collapsed;
             _homeMainArea.Visibility = Visibility.Visible;
             if (_libraryPage != null) _libraryPage.Visibility = Visibility.Collapsed;
+            if (_musicPage != null) _musicPage.Visibility = Visibility.Collapsed;
             UpdateFloatingBackVisibility();
+            UpdateMusicMiniBarVisibility();
             ApplyFilterAndSort();
             UpdateHeaderModeStyles();
             UpdateResponsiveCardLayout();
         }
 
+        private void ShowMusicPage()
+        {
+            EnsureMusicPageBuilt();
+            _isMusicPageOpen = true;
+            _isLibraryPageOpen = false;
+            _isSeriesPageActive = false;
+            _showFavoritesOnly = false;
+            if (_tmdbBackdropGrid != null) _tmdbBackdropGrid.Visibility = Visibility.Collapsed;
+            _homeMainArea.Visibility = Visibility.Collapsed;
+            if (_libraryPage != null) _libraryPage.Visibility = Visibility.Collapsed;
+            _musicPage.Visibility = Visibility.Visible;
+
+            if (!_musicInitialized)
+            {
+                _musicInitialized = true;
+                SetupMusicFolderWatchers();
+                RefreshAudioLibrary();
+            }
+
+            _musicPage.SyncVolumeAndMute(_settings.Volume, _settings.Muted);
+            _musicPage.SyncPlaybackModes(_settings.Shuffle, _settings.Loop, _audioPlaybackRate);
+            _musicPage.SetCurrentTrack(_isAudioMediaActive ? _currentAudioTrack : null);
+            if (_isAudioMediaActive && _mainPlayer != null)
+            {
+                long aLen = _mainPlayer.LengthMs;
+                long aCur = _mainPlayer.TimeMs;
+                double aPos = (aLen > 0 && aCur >= 0)
+                    ? Math.Max(0.0, Math.Min(1.0, (double)aCur / aLen))
+                    : Math.Max(0.0, Math.Min(1.0, _mainPlayer.Position));
+                _musicPage.UpdatePlaybackProgress(aPos, aCur, aLen, _mainPlayer.IsPlaying);
+            }
+            UpdateFloatingBackVisibility();
+            UpdateMusicMiniBarVisibility();
+            UpdateHeaderModeStyles();
+        }
+
         private void ShowLibraryPage()
         {
+            if (_isMusicFullscreen) ToggleMusicFullscreen();
             EnsureLibraryPageBuilt();
             _isLibraryPageOpen = true;
+            _isMusicPageOpen = false;
             _showFavoritesOnly = false;
             _homeMainArea.Visibility = Visibility.Collapsed;
+            if (_musicPage != null) _musicPage.Visibility = Visibility.Collapsed;
             _libraryPage.Visibility = Visibility.Visible;
             RefreshLibraryPage();
+            UpdateMusicMiniBarVisibility();
             UpdateHeaderModeStyles();
             UpdateResponsiveCardLayout();
         }
@@ -994,12 +1216,64 @@ namespace VeloPlayer
                 : Visibility.Collapsed;
         }
 
+        private Thickness GetResponsiveContentPadding(double bottomPad)
+        {
+            double w = ActualWidth > 0 ? ActualWidth : Width;
+            double left = _settings.AutoHideNav
+                ? (w >= 1400.0 ? 52.0 : (w >= 1000.0 ? 36.0 : 24.0))
+                : (w >= 1400.0 ? 116.0 : (w >= 1000.0 ? 108.0 : 98.0));
+            double right = w >= 1400.0 ? 52.0 : (w >= 1000.0 ? 36.0 : 24.0);
+            double top = w >= 1400.0 ? 88.0 : 80.0;
+            return new Thickness(left, top, right, bottomPad);
+        }
+
+        private void ApplyResponsiveMarginsToAllScreens()
+        {
+            bool showMini = _isAudioMediaActive && _currentAudioTrack != null && _viewMode == PlayerViewMode.Library && !_isMusicPageOpen;
+            double bottomPad = showMini ? 96.0 : 32.0;
+            Thickness pad = GetResponsiveContentPadding(bottomPad);
+
+            if (_homeHeader != null)
+            {
+                _homeHeader.Padding = new Thickness(pad.Left, 16.0, pad.Right, 16.0);
+            }
+            if (_folderCountText != null)
+            {
+                _folderCountText.Margin = new Thickness(8, 0, 8, 16);
+            }
+            if (_libraryScroll != null)
+            {
+                // Cards inside ItemsControl carry 8px horizontal margin, so subtract 8px to align outer card edges with the FLUX header
+                _libraryScroll.Padding = new Thickness(Math.Max(0, pad.Left - 8.0), pad.Top, Math.Max(0, pad.Right - 8.0), pad.Bottom);
+            }
+            if (_libraryPageScroll != null)
+            {
+                _libraryPageScroll.Padding = new Thickness(Math.Max(0, pad.Left - 8.0), pad.Top, Math.Max(0, pad.Right - 8.0), pad.Bottom);
+            }
+            if (_musicPage != null)
+            {
+                _musicPage.ApplyResponsiveMargins(new Thickness(pad.Left, pad.Top, pad.Right, 32.0));
+            }
+            if (_musicMiniBar != null)
+            {
+                _musicMiniBar.ApplyResponsiveMargins(pad.Left, pad.Right);
+            }
+
+            // Keep floating nav rail comfortable on short windows
+            double h = ActualHeight > 0 ? ActualHeight : Height;
+            double railGap = h < 660.0 ? 14.0 : 24.0;
+            if (_railMusicBtn != null) _railMusicBtn.Margin = new Thickness(0, railGap, 0, 0);
+            if (_railFavBtn != null) _railFavBtn.Margin = new Thickness(0, railGap, 0, 0);
+            if (_railLibraryBtn != null) _railLibraryBtn.Margin = new Thickness(0, railGap, 0, 0);
+            if (_railSettingsBtn != null) _railSettingsBtn.Margin = new Thickness(0, railGap, 0, 0);
+            if (_floatingNavRail != null)
+            {
+                _floatingNavRail.Padding = h < 660.0 ? new Thickness(8, 10, 8, 10) : new Thickness(8, 16, 8, 16);
+            }
+        }
+
         private void ApplyAutoHideNavSetting()
         {
-            _homeHeader.Padding = new Thickness(96, 16, 24, 16);
-            _folderCountText.Margin = new Thickness(8, 0, 8, 16);
-            _libraryScroll.Padding = new Thickness(88, 96, 16, 24);
-
             if (_settings.AutoHideNav)
             {
                 _navHoverZone.Visibility = Visibility.Visible;
@@ -1010,6 +1284,9 @@ namespace VeloPlayer
                 _navHoverZone.Visibility = Visibility.Collapsed;
                 SetFloatingRailExpanded(true);
             }
+
+            ApplyResponsiveMarginsToAllScreens();
+            UpdateResponsiveCardLayout();
         }
 
         private void SetFloatingRailExpanded(bool expanded)
@@ -1100,6 +1377,8 @@ namespace VeloPlayer
 
         private void UpdateResponsiveCardLayout()
         {
+            ApplyResponsiveMarginsToAllScreens();
+
             double availableWidth = 0;
             if (_isLibraryPageOpen && _libraryPageScroll != null)
             {
@@ -1818,6 +2097,7 @@ namespace VeloPlayer
                 int vol = (int)Math.Round(_volumeSlider.Value);
                 _settings.Volume = vol;
                 if (_mainPlayer != null) _mainPlayer.Volume = vol;
+                if (_musicPage != null) _musicPage.SyncVolumeAndMute(vol, _settings.Muted);
             };
             _volumeSlider.PreviewMouseLeftButtonUp += delegate
             {
@@ -2127,6 +2407,23 @@ namespace VeloPlayer
                 foreach (QueueEntry e in rest) _queueEntries.Add(e);
                 ReindexQueue();
             }
+            if (_isAudioMediaActive && _audioQueueEntries.Count > 1)
+            {
+                List<AudioQueueEntry> rest;
+                if (_settings.Shuffle)
+                {
+                    rest = _audioQueueEntries.Where(delegate(AudioQueueEntry q) { return q != _currentAudioEntry; }).OrderBy(delegate(AudioQueueEntry q) { return _rng.Next(); }).ToList();
+                }
+                else
+                {
+                    rest = _audioQueueEntries.Where(delegate(AudioQueueEntry q) { return q != _currentAudioEntry; }).OrderBy(delegate(AudioQueueEntry q) { return q.DisplayTitle; }, StringComparer.OrdinalIgnoreCase).ToList();
+                }
+                AudioQueueEntry curA = _currentAudioEntry;
+                _audioQueueEntries.Clear();
+                if (curA != null) _audioQueueEntries.Add(curA);
+                foreach (AudioQueueEntry ae in rest) _audioQueueEntries.Add(ae);
+                ReindexAudioQueue();
+            }
             UpdateQueueModeButtonStyles();
             ShowToast(_settings.Shuffle ? "Shuffle: ON" : "Shuffle: OFF");
         }
@@ -2170,6 +2467,10 @@ namespace VeloPlayer
                 _playerLoopBtn.Foreground = loopActive ? AccentPrimary : Brushes.White;
                 _playerLoopBtn.Opacity = loopActive ? 1.0 : 0.85;
                 _playerLoopBtn.ToolTip = loopTip;
+            }
+            if (_musicPage != null)
+            {
+                _musicPage.SyncPlaybackModes(_settings.Shuffle, _settings.Loop, _audioPlaybackRate);
             }
             if (_playlistToggleBtn != null)
             {
@@ -2557,9 +2858,45 @@ namespace VeloPlayer
             addFolderBtn.Content = addBtnContent;
             addFolderBtn.Background = BgCardHover;
             addFolderBtn.Padding = new Thickness(12, 12, 12, 12); // 0.75rem
-            addFolderBtn.Margin = new Thickness(0, 0, 0, 32);
+            addFolderBtn.Margin = new Thickness(0, 0, 0, 28);
             addFolderBtn.Click += delegate { PromptAddFolder(); };
             content.Children.Add(addFolderBtn);
+
+            // Dedicated Music Folders Section
+            content.Children.Add(CreateSettingsHeading("Music Folders"));
+            content.Children.Add(new TextBlock
+            {
+                Text = "Extra audio folders scanned alongside your library sources.",
+                Foreground = TallyBrush,
+                FontFamily = BodyFont,
+                FontSize = 13.6,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 12, 0, 12)
+            });
+
+            _settingsMusicSourcesList = new StackPanel
+            {
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            content.Children.Add(_settingsMusicSourcesList);
+
+            StackPanel addMusicBtnContent = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            addMusicBtnContent.Children.Add(new LucideIconControl(LucideIcon.Music, 16) { Margin = new Thickness(0, 0, 8, 0) });
+            addMusicBtnContent.Children.Add(new TextBlock
+            {
+                Text = "Add Music Folder",
+                FontFamily = BodyFont,
+                FontSize = 14.4,
+                FontWeight = FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Button addMusicFolderBtn = CreateNavButton(string.Empty, "Add a dedicated music folder source");
+            addMusicFolderBtn.Content = addMusicBtnContent;
+            addMusicFolderBtn.Background = BgCardHover;
+            addMusicFolderBtn.Padding = new Thickness(12, 12, 12, 12);
+            addMusicFolderBtn.Margin = new Thickness(0, 0, 0, 32);
+            addMusicFolderBtn.Click += delegate { PromptAddMusicFolder(); };
+            content.Children.Add(addMusicFolderBtn);
 
             // Keyboard Shortcuts Table (matching SettingsModal.tsx)
             content.Children.Add(CreateSettingsHeading("Keyboard Shortcuts"));
@@ -2655,6 +2992,7 @@ namespace VeloPlayer
             if (_tmdbApiKeyBox != null) _tmdbApiKeyBox.Text = _settings.TmdbApiKey ?? string.Empty;
             if (_showTmdbEpChk != null) _showTmdbEpChk.IsChecked = _settings.ShowTmdbEpisodeNames;
             RefreshSettingsSourcesList();
+            RefreshSettingsMusicSourcesList();
             _hotkey2xBtn.Content = Format2xKeyLabel();
             _settingsOverlay.Visibility = Visibility.Visible;
         }
@@ -2729,6 +3067,82 @@ namespace VeloPlayer
 
                 rowCard.Child = g;
                 _settingsSourcesList.Children.Add(rowCard);
+            }
+
+            RefreshSettingsMusicSourcesList();
+        }
+
+        private void RefreshSettingsMusicSourcesList()
+        {
+            if (_settingsMusicSourcesList == null) return;
+            _settingsMusicSourcesList.Children.Clear();
+
+            if (_settings.MusicSources.Count == 0)
+            {
+                _settingsMusicSourcesList.Children.Add(new TextBlock
+                {
+                    Text = "No extra music folders added (library sources are still scanned for audio).",
+                    Foreground = TextMuted,
+                    FontFamily = BodyFont,
+                    FontSize = 13.0,
+                    FontStyle = FontStyles.Italic,
+                    TextWrapping = TextWrapping.Wrap,
+                    Padding = new Thickness(0, 6, 0, 8)
+                });
+                return;
+            }
+
+            foreach (string sourcePath in _settings.MusicSources)
+            {
+                string capturedPath = sourcePath;
+                bool exists = Directory.Exists(capturedPath);
+
+                Border rowCard = new Border
+                {
+                    Background = BgDeep,
+                    BorderBrush = BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(16, 12, 16, 12),
+                    Margin = new Thickness(0, 0, 0, 8)
+                };
+
+                Grid g = new Grid();
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBlock sourceNameTxt = new TextBlock
+                {
+                    Text = capturedPath,
+                    Foreground = exists ? TextPrimary : TallyBrush,
+                    FontFamily = MonoFont,
+                    FontSize = 12.8,
+                    TextWrapping = TextWrapping.Wrap,
+                    ToolTip = capturedPath,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 8, 0)
+                };
+                Grid.SetColumn(sourceNameTxt, 0);
+                g.Children.Add(sourceNameTxt);
+
+                Button removeBtn = new Button
+                {
+                    Content = new LucideIconControl(LucideIcon.Trash2, 16),
+                    Template = CreateRoundIconTemplate(4, WebplayerTheme.FreezeA(26, 255, 77, 79)),
+                    ToolTip = "Remove music folder",
+                    Background = Brushes.Transparent,
+                    Foreground = WebplayerTheme.RemoveRed,
+                    Width = 26,
+                    Height = 26,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Cursor = Cursors.Hand
+                };
+                removeBtn.Click += delegate { RemoveMusicSource(capturedPath); };
+                Grid.SetColumn(removeBtn, 1);
+                g.Children.Add(removeBtn);
+
+                rowCard.Child = g;
+                _settingsMusicSourcesList.Children.Add(rowCard);
             }
         }
 
@@ -3672,6 +4086,354 @@ namespace VeloPlayer
         {
             _fsWatchDebounce.Stop();
             _fsWatchDebounce.Start();
+            if (_musicInitialized) RefreshAudioLibrary();
+        }
+
+        private void PromptAddMusicFolder()
+        {
+            using (System.Windows.Forms.FolderBrowserDialog dlg = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                dlg.Description = "Add a music folder (.mp3, .flac, .wav, .m4a, .aac, .ogg, .opus, .wma)";
+                if (_settings.MusicSources.Count > 0 && Directory.Exists(_settings.MusicSources[0]))
+                {
+                    dlg.SelectedPath = _settings.MusicSources[0];
+                }
+                else if (!string.IsNullOrEmpty(_settings.LastFolder) && Directory.Exists(_settings.LastFolder))
+                {
+                    dlg.SelectedPath = _settings.LastFolder;
+                }
+
+                if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dlg.SelectedPath))
+                {
+                    AddMusicSource(dlg.SelectedPath);
+                }
+            }
+        }
+
+        public void AddMusicSource(string folderPath)
+        {
+            if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath)) return;
+
+            string normalized = AppSettings.NormalizeFolderPath(folderPath);
+            bool added = _settings.AddMusicSource(normalized);
+            _settings.Save();
+
+            if (!added)
+            {
+                ShowToast("Music folder already added: " + GetFolderDisplayName(normalized));
+                RefreshSettingsMusicSourcesList();
+                return;
+            }
+
+            _musicInitialized = true;
+            SetupMusicFolderWatchers();
+            RefreshAudioLibrary();
+            RefreshSettingsMusicSourcesList();
+            ShowToast("Added music folder: " + GetFolderDisplayName(normalized));
+        }
+
+        public void RemoveMusicSource(string folderPath)
+        {
+            string normalized = AppSettings.NormalizeFolderPath(folderPath);
+            if (!_settings.RemoveMusicSource(normalized)) return;
+
+            _settings.Save();
+            SetupMusicFolderWatchers();
+            RefreshAudioLibrary();
+            RefreshSettingsMusicSourcesList();
+            ShowToast("Removed music folder: " + GetFolderDisplayName(normalized));
+        }
+
+        private void DisposeMusicFolderWatchers()
+        {
+            foreach (FileSystemWatcher w in _musicWatchers)
+            {
+                try
+                {
+                    w.EnableRaisingEvents = false;
+                    w.Dispose();
+                }
+                catch
+                {
+                }
+            }
+            _musicWatchers.Clear();
+        }
+
+        private void SetupMusicFolderWatchers()
+        {
+            DisposeMusicFolderWatchers();
+            int gen = System.Threading.Interlocked.Increment(ref _audioWatcherGeneration);
+            List<string> sources = new List<string>(_settings.MusicSources);
+            if (sources.Count == 0) return;
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<FileSystemWatcher> created = new List<FileSystemWatcher>();
+                foreach (string folderPath in sources)
+                {
+                    if (_isClosingApp || gen != _audioWatcherGeneration) break;
+                    if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath)) continue;
+                    try
+                    {
+                        FileSystemWatcher watcher = new FileSystemWatcher(folderPath)
+                        {
+                            IncludeSubdirectories = true,
+                            NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite | NotifyFilters.DirectoryName
+                        };
+                        watcher.Created += delegate { Dispatcher.BeginInvoke(new Action(RefreshAudioLibrary)); };
+                        watcher.Deleted += delegate { Dispatcher.BeginInvoke(new Action(RefreshAudioLibrary)); };
+                        watcher.Renamed += delegate { Dispatcher.BeginInvoke(new Action(RefreshAudioLibrary)); };
+                        watcher.EnableRaisingEvents = true;
+                        created.Add(watcher);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosingApp || gen != _audioWatcherGeneration)
+                    {
+                        foreach (FileSystemWatcher w in created)
+                        {
+                            try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
+                        }
+                        return;
+                    }
+                    _musicWatchers.AddRange(created);
+                }), DispatcherPriority.Background);
+            });
+        }
+
+        private static bool IsSupportedAudioFile(string path)
+        {
+            string ext = Path.GetExtension(path);
+            if (string.IsNullOrEmpty(ext)) return false;
+            return ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".flac", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".wav", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".m4a", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".aac", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".opus", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".wma", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private sealed class ScannedAudioMeta
+        {
+            public string FilePath;
+            public string SourceFolder;
+            public string FileName;
+            public string DisplayName;
+            public string Extension;
+            public long FileSizeBytes;
+            public DateTime ModifiedTime;
+        }
+
+        private void RefreshAudioLibrary()
+        {
+            int gen = System.Threading.Interlocked.Increment(ref _audioScanGeneration);
+            List<string> roots = new List<string>();
+            HashSet<string> rootSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string s in _settings.MusicSources)
+            {
+                if (!string.IsNullOrEmpty(s) && rootSet.Add(s)) roots.Add(s);
+            }
+            foreach (string s in _settings.Sources)
+            {
+                if (!string.IsNullOrEmpty(s) && rootSet.Add(s)) roots.Add(s);
+            }
+
+            if (roots.Count == 0)
+            {
+                _allAudioTracks.Clear();
+                ApplyAudioFilterAndSort();
+                return;
+            }
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                List<ScannedAudioMeta> scanned = new List<ScannedAudioMeta>();
+
+                foreach (string folder in roots)
+                {
+                    if (_isClosingApp || gen != _audioScanGeneration) return;
+                    if (!Directory.Exists(folder)) continue;
+
+                    Queue<string> pendingDirs = new Queue<string>();
+                    pendingDirs.Enqueue(folder);
+                    int visited = 0;
+
+                    while (pendingDirs.Count > 0 && visited < 1000)
+                    {
+                        if (_isClosingApp || gen != _audioScanGeneration) return;
+                        string curDir = pendingDirs.Dequeue();
+                        visited++;
+
+                        try
+                        {
+                            string[] files = Directory.GetFiles(curDir, "*.*", System.IO.SearchOption.TopDirectoryOnly);
+                            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                            foreach (string file in files)
+                            {
+                                if (!IsSupportedAudioFile(file)) continue;
+                                if (!seen.Add(file)) continue;
+                                try
+                                {
+                                    FileInfo fi = new FileInfo(file);
+                                    string ext = Path.GetExtension(file);
+                                    scanned.Add(new ScannedAudioMeta
+                                    {
+                                        FilePath = file,
+                                        SourceFolder = folder,
+                                        FileName = fi.Name,
+                                        DisplayName = Path.GetFileNameWithoutExtension(fi.Name),
+                                        Extension = string.IsNullOrEmpty(ext) ? string.Empty : ext.TrimStart('.').ToUpperInvariant(),
+                                        FileSizeBytes = fi.Length,
+                                        ModifiedTime = fi.LastWriteTime
+                                    });
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+
+                        try
+                        {
+                            string[] subDirs = Directory.GetDirectories(curDir);
+                            Array.Sort(subDirs, StringComparer.OrdinalIgnoreCase);
+                            foreach (string d in subDirs)
+                            {
+                                if (!IsSkippableDirectory(d)) pendingDirs.Enqueue(d);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosingApp || gen != _audioScanGeneration) return;
+
+                    _allAudioTracks.Clear();
+                    foreach (ScannedAudioMeta meta in scanned)
+                    {
+                        AudioTrackItem item;
+                        if (_audioTrackCache.TryGetValue(meta.FilePath, out item))
+                        {
+                            item.SourceFolder = meta.SourceFolder;
+                            item.FileSizeBytes = meta.FileSizeBytes;
+                            item.FileSizeText = VideoItem.FormatSize(meta.FileSizeBytes);
+                            item.ModifiedTime = meta.ModifiedTime;
+                            item.IsPlaying = _isAudioMediaActive && _currentAudioTrack != null &&
+                                string.Equals(meta.FilePath, _currentAudioTrack.FilePath, StringComparison.OrdinalIgnoreCase);
+                            item.IsFavorite = _settings.MusicFavorites.Contains(meta.FilePath);
+                        }
+                        else
+                        {
+                            item = new AudioTrackItem
+                            {
+                                FilePath = meta.FilePath,
+                                SourceFolder = meta.SourceFolder,
+                                FileName = meta.FileName,
+                                DisplayName = meta.DisplayName,
+                                Extension = meta.Extension,
+                                FileSizeBytes = meta.FileSizeBytes,
+                                FileSizeText = VideoItem.FormatSize(meta.FileSizeBytes),
+                                ModifiedTime = meta.ModifiedTime,
+                                IsFavorite = _settings.MusicFavorites.Contains(meta.FilePath)
+                            };
+                            _audioTrackCache[meta.FilePath] = item;
+                        }
+
+                        if (!item.MetadataLoaded && _audioMetaEnqueuedPaths.Add(meta.FilePath))
+                        {
+                            _musicMetaService.Enqueue(item);
+                        }
+                        _allAudioTracks.Add(item);
+                    }
+
+                    ApplyAudioFilterAndSort();
+                }), DispatcherPriority.Background);
+            });
+        }
+
+        private void ApplyAudioFilterAndSort()
+        {
+            if (_musicPage == null) return;
+            string query = _musicPage.SearchQuery;
+            bool favOnly = _musicPage.ShowFavoritesOnly;
+            AudioSortMode sort = _musicPage.SortMode;
+
+            IEnumerable<AudioTrackItem> q = _allAudioTracks;
+            if (favOnly)
+            {
+                q = q.Where(delegate(AudioTrackItem t) { return t.IsFavorite; });
+            }
+            if (!string.IsNullOrEmpty(query))
+            {
+                q = q.Where(delegate(AudioTrackItem t)
+                {
+                    return (t.DisplayTitle != null && t.DisplayTitle.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                           (t.DisplayArtist != null && t.DisplayArtist.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                           (t.DisplayAlbum != null && t.DisplayAlbum.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                           (t.FileName != null && t.FileName.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
+                });
+            }
+
+            List<AudioTrackItem> sorted;
+            if (sort == AudioSortMode.ArtistAsc)
+            {
+                sorted = q.OrderBy(delegate(AudioTrackItem t) { return t.DisplayArtist; }, StringComparer.OrdinalIgnoreCase)
+                          .ThenBy(delegate(AudioTrackItem t) { return t.DisplayTitle; }, StringComparer.OrdinalIgnoreCase)
+                          .ToList();
+            }
+            else if (sort == AudioSortMode.AlbumAsc)
+            {
+                sorted = q.OrderBy(delegate(AudioTrackItem t) { return t.DisplayAlbum; }, StringComparer.OrdinalIgnoreCase)
+                          .ThenBy(delegate(AudioTrackItem t) { return t.DisplayTitle; }, StringComparer.OrdinalIgnoreCase)
+                          .ToList();
+            }
+            else if (sort == AudioSortMode.DateDesc)
+            {
+                sorted = q.OrderByDescending(delegate(AudioTrackItem t) { return t.ModifiedTime; }).ToList();
+            }
+            else if (sort == AudioSortMode.DurationDesc)
+            {
+                sorted = q.OrderByDescending(delegate(AudioTrackItem t) { return t.DurationMs; }).ToList();
+            }
+            else
+            {
+                sorted = q.OrderBy(delegate(AudioTrackItem t) { return t.DisplayTitle; }, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            _filteredAudioTracks.Clear();
+            foreach (AudioTrackItem item in sorted) _filteredAudioTracks.Add(item);
+
+            _musicPage.UpdateTrackCount(_filteredAudioTracks.Count, _allAudioTracks.Count);
+            if (_allAudioTracks.Count == 0)
+            {
+                _musicPage.UpdateEmptyState(false, "No music tracks found",
+                    "Add a folder containing audio files (.mp3, .flac, .wav, .m4a, .aac, .ogg, .opus, .wma).");
+            }
+            else if (_filteredAudioTracks.Count == 0)
+            {
+                _musicPage.UpdateEmptyState(false, favOnly ? "No favorite tracks yet" : "No matching tracks",
+                    favOnly ? "Click the star icon on any track to add it to Favorites." : "Try a different search term.");
+            }
+            else
+            {
+                _musicPage.UpdateEmptyState(true, null, null);
+            }
         }
 
         private static bool IsSupportedVideoFile(string path)
@@ -3838,6 +4600,7 @@ namespace VeloPlayer
                     }
 
                     if (_isLibraryPageOpen) RefreshLibraryPage();
+                    if (_musicInitialized) RefreshAudioLibrary();
                     ApplyFilterAndSort();
                     RefreshSettingsSourcesList();
                 }), DispatcherPriority.Background);
@@ -5059,6 +5822,17 @@ namespace VeloPlayer
             ClearPendingSeekState();
             EnsurePlayerViewBuilt();
 
+            if (_isAudioMediaActive)
+            {
+                _isAudioMediaActive = false;
+                _currentAudioEntry = null;
+                _currentAudioTrack = null;
+                foreach (AudioTrackItem at in _allAudioTracks) at.IsPlaying = false;
+                ReindexAudioQueue();
+                if (_musicPage != null) _musicPage.SetCurrentTrack(null);
+                UpdateMusicMiniBarVisibility();
+            }
+
             _currentQueueEntry = entry;
             _currentPlayingPath = entry.FilePath;
             _hasActiveMedia = true;
@@ -5154,6 +5928,317 @@ namespace VeloPlayer
             {
                 PlayQueueEntry(_queueEntries[_queueEntries.Count - 1]);
             }
+        }
+
+        private void PlayAudioTrack(AudioTrackItem track)
+        {
+            if (track == null || string.IsNullOrEmpty(track.FilePath) || !File.Exists(track.FilePath)) return;
+
+            if (_audioQueueEntries.Count == 0)
+            {
+                List<AudioTrackItem> list = new List<AudioTrackItem>(_filteredAudioTracks);
+                if (_settings.Shuffle && list.Count > 1)
+                {
+                    list.Remove(track);
+                    list = list.OrderBy(delegate(AudioTrackItem t) { return _rng.Next(); }).ToList();
+                    list.Insert(0, track);
+                }
+                foreach (AudioTrackItem t in list)
+                {
+                    _audioQueueEntries.Add(new AudioQueueEntry { Id = Guid.NewGuid().ToString("N"), Track = t });
+                    t.InQueue = true;
+                }
+            }
+
+            AudioQueueEntry match = _audioQueueEntries.FirstOrDefault(delegate(AudioQueueEntry q)
+            {
+                return string.Equals(q.FilePath, track.FilePath, StringComparison.OrdinalIgnoreCase);
+            });
+            if (match == null)
+            {
+                match = AddAudioToQueue(track, false);
+            }
+
+            PlayAudioQueueEntry(match);
+        }
+
+        private AudioQueueEntry AddAudioToQueue(AudioTrackItem track, bool playNext)
+        {
+            if (track == null) return null;
+            AudioQueueEntry entry = new AudioQueueEntry { Id = Guid.NewGuid().ToString("N"), Track = track };
+            track.InQueue = true;
+
+            if (playNext && _currentAudioEntry != null)
+            {
+                int idx = _audioQueueEntries.IndexOf(_currentAudioEntry);
+                if (idx >= 0 && idx + 1 <= _audioQueueEntries.Count)
+                {
+                    _audioQueueEntries.Insert(idx + 1, entry);
+                }
+                else
+                {
+                    _audioQueueEntries.Add(entry);
+                }
+            }
+            else
+            {
+                _audioQueueEntries.Add(entry);
+            }
+
+            ReindexAudioQueue();
+            ShowToast(playNext ? "Playing next: " + track.DisplayTitle : "Added to queue: " + track.DisplayTitle);
+            return entry;
+        }
+
+        private void PlayAudioQueueEntry(AudioQueueEntry entry)
+        {
+            if (entry == null || entry.Track == null || !File.Exists(entry.FilePath)) return;
+
+            if (_hoverController != null) _hoverController.StopImmediate();
+            if (_seekPreviewController != null) _seekPreviewController.ReleaseMedia();
+            ClearPendingSeekState();
+
+            // Clear active video state cleanly before switching shared LibVlcPlayer to audio
+            _hasActiveMedia = false;
+            _currentPlayingPath = null;
+            _currentQueueEntry = null;
+            foreach (VideoItem v in _allVideos) v.IsPlaying = false;
+            foreach (VideoItem v in _libraryFolderVideos) v.IsPlaying = false;
+            ReindexQueue();
+            if (_inAppPipCard != null) _inAppPipCard.Visibility = Visibility.Collapsed;
+            if (_popOutWindow != null && _popOutWindow.IsVisible) _popOutWindow.Hide();
+
+            _isAudioMediaActive = true;
+            _currentAudioEntry = entry;
+            _currentAudioTrack = entry.Track;
+
+            foreach (AudioTrackItem t in _allAudioTracks)
+            {
+                t.IsPlaying = string.Equals(t.FilePath, entry.FilePath, StringComparison.OrdinalIgnoreCase);
+            }
+            ReindexAudioQueue();
+
+            EnsureMainVlcReady();
+            _ignoreAudioEndedUntilUtc = DateTime.UtcNow.AddMilliseconds(750);
+            _deferredSeekRatio = -1.0;
+            _mainPlayer.StopAndReleaseMedia();
+            _mainPlayer.SetHwnd(IntPtr.Zero);
+            _mainPlayer.Volume = _settings.Volume;
+            _mainPlayer.Muted = _settings.Muted;
+            _mainPlayer.LoadAndPlay(entry.FilePath);
+            if (Math.Abs(_audioPlaybackRate - 1.0f) > 0.01f)
+            {
+                _mainPlayer.Rate = _audioPlaybackRate;
+            }
+
+            if (_musicPage != null)
+            {
+                _musicPage.SetCurrentTrack(_currentAudioTrack);
+                _musicPage.UpdatePlaybackProgress(0.0, 0, entry.Track.DurationMs, true);
+                _musicPage.SyncVolumeAndMute(_settings.Volume, _settings.Muted);
+                _musicPage.SyncPlaybackModes(_settings.Shuffle, _settings.Loop, _audioPlaybackRate);
+            }
+            if (_musicMiniBar != null)
+            {
+                _musicMiniBar.SetTrack(_currentAudioTrack);
+                _musicMiniBar.UpdateProgress(0.0, true);
+            }
+            UpdateMusicMiniBarVisibility();
+        }
+
+        private void EnsureAudioQueuePopulated()
+        {
+            if (_audioQueueEntries.Count > 0 || _filteredAudioTracks.Count == 0) return;
+            List<AudioTrackItem> list = new List<AudioTrackItem>(_filteredAudioTracks);
+            if (_settings.Shuffle && list.Count > 1)
+            {
+                list = list.OrderBy(delegate(AudioTrackItem t) { return _rng.Next(); }).ToList();
+            }
+            foreach (AudioTrackItem t in list)
+            {
+                _audioQueueEntries.Add(new AudioQueueEntry { Id = Guid.NewGuid().ToString("N"), Track = t });
+                t.InQueue = true;
+            }
+            ReindexAudioQueue();
+        }
+
+        private void PlayNextAudioInQueue(bool fromAutoEnd)
+        {
+            if (_audioQueueEntries.Count == 0)
+            {
+                if (!fromAutoEnd)
+                {
+                    EnsureAudioQueuePopulated();
+                    if (_audioQueueEntries.Count > 0)
+                    {
+                        PlayAudioQueueEntry(_audioQueueEntries[0]);
+                        return;
+                    }
+                }
+                if (fromAutoEnd) StopAndClearAudioPlayback();
+                return;
+            }
+
+            if (fromAutoEnd && _settings.Loop == LoopMode.One && _currentAudioEntry != null)
+            {
+                PlayAudioQueueEntry(_currentAudioEntry);
+                return;
+            }
+
+            if (_settings.Shuffle && _audioQueueEntries.Count > 1)
+            {
+                List<AudioQueueEntry> candidates = _audioQueueEntries.Where(delegate(AudioQueueEntry q) { return q != _currentAudioEntry; }).ToList();
+                if (candidates.Count > 0)
+                {
+                    PlayAudioQueueEntry(candidates[_rng.Next(candidates.Count)]);
+                    return;
+                }
+            }
+
+            int idx = _currentAudioEntry != null ? _audioQueueEntries.IndexOf(_currentAudioEntry) : -1;
+            int nextIdx = idx + 1;
+            if (nextIdx < _audioQueueEntries.Count)
+            {
+                PlayAudioQueueEntry(_audioQueueEntries[nextIdx]);
+            }
+            else if (_settings.Loop == LoopMode.All)
+            {
+                PlayAudioQueueEntry(_audioQueueEntries[0]);
+            }
+            else if (fromAutoEnd && _musicPage != null)
+            {
+                _musicPage.UpdatePlaybackProgress(0.0, 0, _currentAudioTrack != null ? _currentAudioTrack.DurationMs : 0, false);
+            }
+            else if (!fromAutoEnd)
+            {
+                PlayAudioQueueEntry(_audioQueueEntries[0]);
+            }
+        }
+
+        private void PlayPreviousAudioInQueue()
+        {
+            if (_audioQueueEntries.Count == 0)
+            {
+                EnsureAudioQueuePopulated();
+                if (_audioQueueEntries.Count > 0) PlayAudioQueueEntry(_audioQueueEntries[0]);
+                return;
+            }
+            if (_isAudioMediaActive && _mainPlayer != null && _mainPlayer.TimeMs > 3000)
+            {
+                SeekToRatio(0.0);
+                return;
+            }
+
+            int idx = _currentAudioEntry != null ? _audioQueueEntries.IndexOf(_currentAudioEntry) : 0;
+            int prevIdx = idx - 1;
+            if (prevIdx >= 0)
+            {
+                PlayAudioQueueEntry(_audioQueueEntries[prevIdx]);
+            }
+            else if (_settings.Loop == LoopMode.All)
+            {
+                PlayAudioQueueEntry(_audioQueueEntries[_audioQueueEntries.Count - 1]);
+            }
+            else
+            {
+                SeekToRatio(0.0);
+            }
+        }
+
+        private void MoveAudioQueueEntry(AudioQueueEntry entry, int delta)
+        {
+            int idx = _audioQueueEntries.IndexOf(entry);
+            int target = idx + delta;
+            if (idx < 0 || target < 0 || target >= _audioQueueEntries.Count) return;
+            _audioQueueEntries.Move(idx, target);
+            ReindexAudioQueue();
+        }
+
+        private void RemoveAudioQueueEntry(AudioQueueEntry entry)
+        {
+            if (entry == null) return;
+            bool wasCurrent = entry == _currentAudioEntry;
+            _audioQueueEntries.Remove(entry);
+            if (entry.Track != null)
+            {
+                entry.Track.InQueue = _audioQueueEntries.Any(delegate(AudioQueueEntry q) { return q.Track == entry.Track; });
+            }
+            ReindexAudioQueue();
+            if (wasCurrent)
+            {
+                if (_audioQueueEntries.Count > 0) PlayNextAudioInQueue(false);
+                else StopAndClearAudioPlayback();
+            }
+        }
+
+        private void ClearAudioQueue()
+        {
+            foreach (AudioQueueEntry q in _audioQueueEntries)
+            {
+                if (q.Track != null) q.Track.InQueue = false;
+            }
+            _audioQueueEntries.Clear();
+            if (_isAudioMediaActive)
+            {
+                StopAndClearAudioPlayback();
+            }
+        }
+
+        private void ReindexAudioQueue()
+        {
+            for (int i = 0; i < _audioQueueEntries.Count; i++)
+            {
+                AudioQueueEntry entry = _audioQueueEntries[i];
+                entry.IndexDisplay = i + 1;
+                entry.IsCurrent = (entry == _currentAudioEntry);
+                entry.RefreshFromTrack();
+            }
+        }
+
+        private void ToggleAudioFavorite(AudioTrackItem track)
+        {
+            if (track == null || string.IsNullOrEmpty(track.FilePath)) return;
+            if (_settings.MusicFavorites.Contains(track.FilePath))
+            {
+                _settings.MusicFavorites.Remove(track.FilePath);
+                track.IsFavorite = false;
+                ShowToast("Removed from music favorites");
+            }
+            else
+            {
+                _settings.MusicFavorites.Add(track.FilePath);
+                track.IsFavorite = true;
+                ShowToast("Added to music favorites");
+            }
+            _settings.Save();
+            if (_musicPage != null && _musicPage.ShowFavoritesOnly)
+            {
+                ApplyAudioFilterAndSort();
+            }
+        }
+
+        private void StopAndClearAudioPlayback()
+        {
+            ClearPendingSeekState();
+            if (_isAudioMediaActive && _mainPlayer != null)
+            {
+                _mainPlayer.StopAndReleaseMedia();
+            }
+            _isAudioMediaActive = false;
+            _currentAudioEntry = null;
+            _currentAudioTrack = null;
+            foreach (AudioTrackItem t in _allAudioTracks) t.IsPlaying = false;
+            ReindexAudioQueue();
+            if (_musicPage != null) _musicPage.SetCurrentTrack(null);
+            UpdateMusicMiniBarVisibility();
+        }
+
+        private void UpdateMusicMiniBarVisibility()
+        {
+            if (_musicMiniBar == null) return;
+            bool showMini = _isAudioMediaActive && _currentAudioTrack != null && _viewMode == PlayerViewMode.Library && !_isMusicPageOpen;
+            _musicMiniBar.Visibility = showMini ? Visibility.Visible : Visibility.Collapsed;
+            ApplyResponsiveMarginsToAllScreens();
         }
 
         private void StopAndClearPlayback()
@@ -5311,8 +6396,9 @@ namespace VeloPlayer
 
         private void UpdateHeaderModeStyles()
         {
-            ApplyRailStyle(_railHomeBtn, _viewMode == PlayerViewMode.Library && !_isLibraryPageOpen && !_showFavoritesOnly);
-            ApplyRailStyle(_railFavBtn, _viewMode == PlayerViewMode.Library && !_isLibraryPageOpen && _showFavoritesOnly);
+            ApplyRailStyle(_railHomeBtn, _viewMode == PlayerViewMode.Library && !_isLibraryPageOpen && !_isMusicPageOpen && !_showFavoritesOnly);
+            ApplyRailStyle(_railMusicBtn, _viewMode == PlayerViewMode.Library && _isMusicPageOpen);
+            ApplyRailStyle(_railFavBtn, _viewMode == PlayerViewMode.Library && !_isLibraryPageOpen && !_isMusicPageOpen && _showFavoritesOnly);
             ApplyRailStyle(_railLibraryBtn, _viewMode == PlayerViewMode.Library && _isLibraryPageOpen);
             ApplyRailStyle(_railSettingsBtn, _settingsOverlay != null && _settingsOverlay.Visibility == Visibility.Visible);
             UpdateQueueModeButtonStyles();
@@ -5501,6 +6587,73 @@ namespace VeloPlayer
                 _fsControlsWindow.SetControlsVisible(false, true);
             }
 
+            if (_isAudioMediaActive && _mainPlayer != null)
+            {
+                LibVlcState ast = _mainPlayer.State;
+                if (ast == LibVlcState.Ended)
+                {
+                    if (DateTime.UtcNow >= _ignoreAudioEndedUntilUtc)
+                    {
+                        PlayNextAudioInQueue(true);
+                    }
+                    return;
+                }
+
+                bool aPlaying = (ast == LibVlcState.Playing);
+                long aCur = _mainPlayer.TimeMs;
+                long aLen = _mainPlayer.LengthMs;
+                if (aLen <= 0 && _currentAudioTrack != null && _currentAudioTrack.DurationMs > 0)
+                {
+                    aLen = _currentAudioTrack.DurationMs;
+                }
+                float aRawPos = _mainPlayer.Position;
+
+                if (_deferredSeekRatio >= 0.0 && (ast == LibVlcState.Playing || ast == LibVlcState.Paused) && _mainPlayer.LengthMs > 0)
+                {
+                    double defA = _deferredSeekRatio;
+                    _deferredSeekRatio = -1.0;
+                    SeekToRatio(defA);
+                    return;
+                }
+
+                float aPos = (aLen > 0 && aCur >= 0)
+                    ? (float)Math.Max(0.0, Math.Min(1.0, (double)aCur / aLen))
+                    : Math.Max(0.0f, Math.Min(1.0f, aRawPos));
+
+                if (_currentAudioTrack != null && aLen > 0 && _currentAudioTrack.DurationMs <= 0)
+                {
+                    _currentAudioTrack.DurationMs = aLen;
+                    if (_currentAudioEntry != null) _currentAudioEntry.RefreshFromTrack();
+                }
+
+                float aDisplayPos = aPos;
+                long aDisplayCur = aCur;
+                if (DateTime.UtcNow < _pendingSeekUntilUtc && _pendingSeekTargetRatio >= 0.0)
+                {
+                    long catchUpMs = aLen > 0 ? Math.Max(150, Math.Min(900, aLen / 20)) : 900;
+                    bool caughtUp = (aLen > 0 && _pendingSeekTargetMs >= 0 && aCur >= 0 && Math.Abs(aCur - _pendingSeekTargetMs) < catchUpMs)
+                        || (aLen <= 0 && Math.Abs(aPos - _pendingSeekTargetRatio) < 0.012);
+                    if (caughtUp)
+                    {
+                        _pendingSeekUntilUtc = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        aDisplayPos = (float)_pendingSeekTargetRatio;
+                        aDisplayCur = _pendingSeekTargetMs >= 0
+                            ? _pendingSeekTargetMs
+                            : (aLen > 0 ? (long)Math.Round(_pendingSeekTargetRatio * aLen) : aCur);
+                    }
+                }
+
+                if (_musicPage != null) _musicPage.UpdatePlaybackProgress(aDisplayPos, aDisplayCur, aLen, aPlaying);
+                if (_musicMiniBar != null && _musicMiniBar.Visibility == Visibility.Visible)
+                {
+                    _musicMiniBar.UpdateProgress(aDisplayPos, aPlaying);
+                }
+                return;
+            }
+
             if (!_hasActiveMedia || _mainPlayer == null) return;
 
             LibVlcState st = _mainPlayer.State;
@@ -5633,20 +6786,36 @@ namespace VeloPlayer
 
         private void SeekToRatio(double ratio)
         {
-            if (!_hasActiveMedia || _mainPlayer == null) return;
+            bool active = _hasActiveMedia || _isAudioMediaActive;
+            if (!active || _mainPlayer == null) return;
             double clamped = Math.Max(0.0, Math.Min(1.0, ratio));
 
             LibVlcState st = _mainPlayer.State;
             if (st == LibVlcState.Ended || st == LibVlcState.Stopped)
             {
-                if (!string.IsNullOrEmpty(_currentPlayingPath))
+                string resumePath = _isAudioMediaActive
+                    ? (_currentAudioTrack != null ? _currentAudioTrack.FilePath : null)
+                    : _currentPlayingPath;
+                if (!string.IsNullOrEmpty(resumePath))
                 {
                     _deferredSeekRatio = clamped;
-                    _mainPlayer.LoadAndPlay(_currentPlayingPath);
-                    ApplyBasePlaybackRate();
+                    _mainPlayer.LoadAndPlay(resumePath);
+                    if (_isAudioMediaActive) _mainPlayer.Rate = _audioPlaybackRate;
+                    else ApplyBasePlaybackRate();
                     SetPendingSeekTarget(clamped, -1, 1500);
-                    UpdateSeekUiImmediate(clamped);
+                    if (!_isAudioMediaActive) UpdateSeekUiImmediate(clamped);
                 }
+                return;
+            }
+
+            if (_isAudioMediaActive && (st == LibVlcState.Opening || st == LibVlcState.Buffering))
+            {
+                long knownLen = _currentAudioTrack != null ? _currentAudioTrack.DurationMs : 0;
+                long estMs = knownLen > 0 ? (long)Math.Round(clamped * knownLen) : 0;
+                _deferredSeekRatio = clamped;
+                SetPendingSeekTarget(clamped, estMs > 0 ? estMs : -1, 1500);
+                if (_musicPage != null) _musicPage.UpdatePlaybackProgress(clamped, estMs, knownLen, true);
+                if (_musicMiniBar != null) _musicMiniBar.UpdateProgress(clamped, true);
                 return;
             }
 
@@ -5659,15 +6828,33 @@ namespace VeloPlayer
                 targetMs = Math.Max(0, Math.Min(maxMs, targetMs));
                 _mainPlayer.TimeMs = targetMs;
                 double finalRatio = Math.Max(0.0, Math.Min(1.0, (double)targetMs / len));
-                SetPendingSeekTarget(finalRatio, targetMs);
-                UpdateSeekUiImmediate(finalRatio);
+                SetPendingSeekTarget(finalRatio, targetMs, _isAudioMediaActive ? 950 : 550);
+                if (_isAudioMediaActive)
+                {
+                    if (_musicPage != null) _musicPage.UpdatePlaybackProgress(finalRatio, targetMs, len, _mainPlayer.IsPlaying);
+                    if (_musicMiniBar != null) _musicMiniBar.UpdateProgress(finalRatio, _mainPlayer.IsPlaying);
+                }
+                else
+                {
+                    UpdateSeekUiImmediate(finalRatio);
+                }
             }
             else
             {
                 float pos = (float)Math.Min(0.999, clamped);
                 _mainPlayer.Position = pos;
-                SetPendingSeekTarget(pos, -1);
-                UpdateSeekUiImmediate(pos);
+                SetPendingSeekTarget(pos, -1, _isAudioMediaActive ? 950 : 550);
+                if (_isAudioMediaActive)
+                {
+                    long knownLen = _currentAudioTrack != null ? _currentAudioTrack.DurationMs : 0;
+                    long estMs = knownLen > 0 ? (long)Math.Round(pos * knownLen) : 0;
+                    if (_musicPage != null) _musicPage.UpdatePlaybackProgress(pos, estMs, knownLen, _mainPlayer.IsPlaying);
+                    if (_musicMiniBar != null) _musicMiniBar.UpdateProgress(pos, _mainPlayer.IsPlaying);
+                }
+                else
+                {
+                    UpdateSeekUiImmediate(pos);
+                }
             }
         }
 
@@ -5718,8 +6905,22 @@ namespace VeloPlayer
 
         private void TogglePlayPause()
         {
+            if (_isAudioMediaActive)
+            {
+                if (_mainPlayer == null) return;
+                bool willPlayAudio = !_mainPlayer.IsPlaying;
+                _mainPlayer.TogglePause();
+                ShowPlayPauseIndicator(willPlayAudio);
+                return;
+            }
             if (!_hasActiveMedia)
             {
+                if (_isMusicPageOpen)
+                {
+                    if (_audioQueueEntries.Count > 0) PlayAudioQueueEntry(_audioQueueEntries[0]);
+                    else if (_filteredAudioTracks.Count > 0) PlayAudioTrack(_filteredAudioTracks[0]);
+                    return;
+                }
                 if (_queueEntries.Count > 0) PlayQueueEntry(_queueEntries[0]);
                 else if (_filteredVideos.Count > 0) PlayVideoFromLibrary(_filteredVideos[0], true);
                 return;
@@ -5733,24 +6934,27 @@ namespace VeloPlayer
 
         private void SeekRelativeMs(long deltaMs)
         {
-            if (!_hasActiveMedia || _mainPlayer == null) return;
+            if ((!_hasActiveMedia && !_isAudioMediaActive) || _mainPlayer == null) return;
             LibVlcState st = _mainPlayer.State;
             if (st == LibVlcState.Ended || st == LibVlcState.Stopped)
             {
-                long baseEndedMs = (_currentQueueEntry != null && _currentQueueEntry.Video != null && _currentQueueEntry.Video.DurationMs > 0)
-                    ? _currentQueueEntry.Video.DurationMs
-                    : 0;
+                long baseEndedMs = _isAudioMediaActive
+                    ? (_currentAudioTrack != null && _currentAudioTrack.DurationMs > 0 ? _currentAudioTrack.DurationMs : 0)
+                    : ((_currentQueueEntry != null && _currentQueueEntry.Video != null && _currentQueueEntry.Video.DurationMs > 0)
+                        ? _currentQueueEntry.Video.DurationMs
+                        : 0);
                 if (deltaMs < 0 && baseEndedMs > 0)
                 {
                     double ratio = Math.Max(0.0, Math.Min(1.0, (double)(baseEndedMs + deltaMs) / baseEndedMs));
                     SeekToRatio(ratio);
                     ShowSeekIndicator((int)(deltaMs / 1000));
-                    if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+                    if (!_isAudioMediaActive && _viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
                 }
                 return;
             }
 
             long len = _mainPlayer.LengthMs;
+            if (len <= 0 && _isAudioMediaActive && _currentAudioTrack != null) len = _currentAudioTrack.DurationMs;
             long baseMs = (DateTime.UtcNow < _pendingSeekUntilUtc && _pendingSeekTargetMs >= 0)
                 ? _pendingSeekTargetMs
                 : Math.Max(0, _mainPlayer.TimeMs);
@@ -5761,11 +6965,19 @@ namespace VeloPlayer
             double targetRatio = len > 0
                 ? Math.Max(0.0, Math.Min(1.0, (double)target / len))
                 : Math.Max(0.0, Math.Min(1.0, _mainPlayer.Position));
-            SetPendingSeekTarget(targetRatio, target);
-            UpdateSeekUiImmediate(targetRatio);
+            SetPendingSeekTarget(targetRatio, target, _isAudioMediaActive ? 950 : 550);
+            if (_isAudioMediaActive)
+            {
+                if (_musicPage != null) _musicPage.UpdatePlaybackProgress(targetRatio, target, len, _mainPlayer.IsPlaying);
+                if (_musicMiniBar != null) _musicMiniBar.UpdateProgress(targetRatio, _mainPlayer.IsPlaying);
+            }
+            else
+            {
+                UpdateSeekUiImmediate(targetRatio);
+            }
 
             ShowSeekIndicator((int)(deltaMs / 1000));
-            if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+            if (!_isAudioMediaActive && _viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
         }
 
         private void ToggleMute()
@@ -5775,6 +6987,7 @@ namespace VeloPlayer
             if (_muteIcon != null) _muteIcon.Kind = _settings.Muted ? LucideIcon.VolumeX : LucideIcon.Volume2;
             if (_inAppPipOverlay != null) _inAppPipOverlay.SetMuted(_settings.Muted);
             if (_popOutWindow != null) _popOutWindow.SetMuted(_settings.Muted);
+            if (_musicPage != null) _musicPage.SyncVolumeAndMute(_settings.Volume, _settings.Muted);
             _settings.Save();
             ShowToast(_settings.Muted ? "Muted" : string.Format("Volume {0}%", _settings.Volume));
             if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
@@ -6313,12 +7526,12 @@ namespace VeloPlayer
                 e.Handled = true;
                 TogglePlayPause();
             }
-            else if (k == Key.Left && (_hasActiveMedia || _viewMode != PlayerViewMode.Library))
+            else if (k == Key.Left && (_hasActiveMedia || _isAudioMediaActive || _viewMode != PlayerViewMode.Library))
             {
                 e.Handled = true;
                 SeekRelativeMs(-5000);
             }
-            else if (k == Key.Right && (_hasActiveMedia || _viewMode != PlayerViewMode.Library))
+            else if (k == Key.Right && (_hasActiveMedia || _isAudioMediaActive || _viewMode != PlayerViewMode.Library))
             {
                 e.Handled = true;
                 SeekRelativeMs(5000);
@@ -6352,39 +7565,39 @@ namespace VeloPlayer
                 _speedSlider.Value = Math.Min(3.0, _speedSlider.Value + 0.25);
                 ShowToast(string.Format("Speed {0:0.##}x", GetSelectedBaseRate()));
             }
-            else if (k >= Key.D0 && k <= Key.D9 && _hasActiveMedia && _mainPlayer != null)
+            else if (k >= Key.D0 && k <= Key.D9 && (_hasActiveMedia || _isAudioMediaActive) && _mainPlayer != null)
             {
                 e.Handled = true;
                 float pct = (k - Key.D0) * 0.1f;
                 SeekToRatio(pct);
                 ShowToast(string.Format("{0}%", (int)(pct * 100)));
-                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+                if (!_isAudioMediaActive && _viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
-            else if (k >= Key.NumPad0 && k <= Key.NumPad9 && _hasActiveMedia && _mainPlayer != null)
+            else if (k >= Key.NumPad0 && k <= Key.NumPad9 && (_hasActiveMedia || _isAudioMediaActive) && _mainPlayer != null)
             {
                 e.Handled = true;
                 float pct = (k - Key.NumPad0) * 0.1f;
                 SeekToRatio(pct);
                 ShowToast(string.Format("{0}%", (int)(pct * 100)));
-                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+                if (!_isAudioMediaActive && _viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
-            else if (k == Key.Up && (_hasActiveMedia || _viewMode != PlayerViewMode.Library))
+            else if (k == Key.Up && (_hasActiveMedia || _isAudioMediaActive || _viewMode != PlayerViewMode.Library))
             {
                 e.Handled = true;
                 EnsurePlayerViewBuilt();
                 _volumeSlider.Value = Math.Min(125, _volumeSlider.Value + 5);
                 _settings.Save();
                 ShowToast(string.Format("Volume {0}%", (int)_volumeSlider.Value));
-                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+                if (!_isAudioMediaActive && _viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
-            else if (k == Key.Down && (_hasActiveMedia || _viewMode != PlayerViewMode.Library))
+            else if (k == Key.Down && (_hasActiveMedia || _isAudioMediaActive || _viewMode != PlayerViewMode.Library))
             {
                 e.Handled = true;
                 EnsurePlayerViewBuilt();
                 _volumeSlider.Value = Math.Max(0, _volumeSlider.Value - 5);
                 _settings.Save();
                 ShowToast(string.Format("Volume {0}%", (int)_volumeSlider.Value));
-                if (_viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
+                if (!_isAudioMediaActive && _viewMode == PlayerViewMode.Theater) WakeFullscreenControls();
             }
             else if (k == Key.M)
             {
@@ -6396,12 +7609,17 @@ namespace VeloPlayer
                 e.Handled = true;
                 TogglePlaylistSidebar();
             }
-            else if (k == Key.F)
+            else if (k == Key.F && _isMusicPageOpen)
+            {
+                e.Handled = true;
+                ToggleMusicFullscreen();
+            }
+            else if (k == Key.F && !_isAudioMediaActive && !_isMusicPageOpen)
             {
                 e.Handled = true;
                 ToggleFullscreen();
             }
-            else if (k == Key.P && shiftHeld)
+            else if (k == Key.P && shiftHeld && !_isAudioMediaActive && !_isMusicPageOpen)
             {
                 e.Handled = true;
                 TogglePopOutPip();
@@ -6409,12 +7627,14 @@ namespace VeloPlayer
             else if (k == Key.P)
             {
                 e.Handled = true;
-                PlayPreviousInQueue();
+                if (_isAudioMediaActive || _isMusicPageOpen) PlayPreviousAudioInQueue();
+                else PlayPreviousInQueue();
             }
             else if (k == Key.N)
             {
                 e.Handled = true;
-                PlayNextInQueue(false);
+                if (_isAudioMediaActive || _isMusicPageOpen) PlayNextAudioInQueue(false);
+                else PlayNextInQueue(false);
             }
             else if (k == Key.Escape)
             {
@@ -6448,6 +7668,11 @@ namespace VeloPlayer
                     e.Handled = true;
                     NavigateLibraryBack();
                 }
+                else if (_isMusicFullscreen)
+                {
+                    e.Handled = true;
+                    ToggleMusicFullscreen();
+                }
                 else if (_isFullscreen)
                 {
                     e.Handled = true;
@@ -6477,10 +7702,12 @@ namespace VeloPlayer
 
             _settings.Save();
             DisposeFolderWatchers();
+            DisposeMusicFolderWatchers();
 
             if (_hoverController != null) _hoverController.Dispose();
             if (_seekPreviewController != null) _seekPreviewController.Dispose();
             _thumbService.Dispose();
+            _musicMetaService.Dispose();
             if (_mainPlayer != null) _mainPlayer.Dispose();
             if (_mainVlc != null) _mainVlc.Dispose();
 

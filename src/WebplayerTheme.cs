@@ -44,7 +44,8 @@ namespace VeloPlayer
         Tag,
         RefreshCw,
         ChevronUp,
-        ChevronDown
+        ChevronDown,
+        AudioLines
     }
 
     public sealed class LucideIconControl : ContentControl
@@ -274,6 +275,10 @@ namespace VeloPlayer
 
                 case LucideIcon.ChevronDown:
                     AddPath(canvas, "M6 9 L12 15 L18 9", fgBinding, strokeW, false);
+                    break;
+
+                case LucideIcon.AudioLines:
+                    AddPath(canvas, "M2 10v3 M6 6v11 M10 3v18 M14 8v7 M18 5v13 M22 10v3", fgBinding, strokeW, false);
                     break;
             }
 

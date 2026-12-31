@@ -17,6 +17,8 @@ $sources = @(
     (Join-Path $PSScriptRoot "src\ThumbnailService.cs"),
     (Join-Path $PSScriptRoot "src\HoverAndSeekPreview.cs"),
     (Join-Path $PSScriptRoot "src\PipAndHud.cs"),
+    (Join-Path $PSScriptRoot "src\MusicMetadataService.cs"),
+    (Join-Path $PSScriptRoot "src\MusicPlayerView.cs"),
     (Join-Path $PSScriptRoot "src\MainWindow.cs"),
     (Join-Path $PSScriptRoot "src\App.cs")
 )

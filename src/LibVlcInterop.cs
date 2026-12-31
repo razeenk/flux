@@ -46,6 +46,27 @@ namespace VeloPlayer
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     }
 
+    public enum LibVlcMeta
+    {
+        Title = 0,
+        Artist = 1,
+        Genre = 2,
+        Copyright = 3,
+        Album = 4,
+        TrackNumber = 5,
+        Description = 6,
+        Rating = 7,
+        Date = 8,
+        Setting = 9,
+        URL = 10,
+        Language = 11,
+        NowPlaying = 12,
+        Publisher = 13,
+        EncodedBy = 14,
+        ArtworkURL = 15,
+        TrackID = 16
+    }
+
     public enum LibVlcState
     {
         NothingSpecial = 0,
@@ -110,6 +131,27 @@ namespace VeloPlayer
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int libvlc_media_get_parsed_status(IntPtr pMedia);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr libvlc_media_get_meta(IntPtr pMedia, int eMeta);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void libvlc_free(IntPtr ptr);
+
+        public static string ReadAndFreeMeta(IntPtr pMedia, LibVlcMeta meta)
+        {
+            if (pMedia == IntPtr.Zero) return string.Empty;
+            IntPtr ptr = libvlc_media_get_meta(pMedia, (int)meta);
+            if (ptr == IntPtr.Zero) return string.Empty;
+            try
+            {
+                return PtrToUtf8String(ptr);
+            }
+            finally
+            {
+                libvlc_free(ptr);
+            }
+        }
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr libvlc_media_player_new(IntPtr pInstance);

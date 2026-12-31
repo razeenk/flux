@@ -21,6 +21,15 @@ namespace VeloPlayer
         SizeDesc = 2
     }
 
+    public enum AudioSortMode
+    {
+        TitleAsc = 0,
+        ArtistAsc = 1,
+        AlbumAsc = 2,
+        DateDesc = 3,
+        DurationDesc = 4
+    }
+
     public enum PlayerViewMode
     {
         Library = 0,
@@ -389,6 +398,299 @@ namespace VeloPlayer
         }
     }
 
+    public sealed class AudioTrackItem : INotifyPropertyChanged
+    {
+        private string _title;
+        private string _artist;
+        private string _album;
+        private string _genre;
+        private string _trackNumber;
+        private long _durationMs;
+        private BitmapSource _albumArt;
+        private bool _isPlaying;
+        private bool _isFavorite;
+        private bool _inQueue;
+        private bool _metadataLoaded;
+
+        public string FilePath { get; set; }
+        public string SourceFolder { get; set; }
+        public string FileName { get; set; }
+        public string DisplayName { get; set; }
+        public string Extension { get; set; }
+        public long FileSizeBytes { get; set; }
+        public string FileSizeText { get; set; }
+        public DateTime ModifiedTime { get; set; }
+
+        public string Title
+        {
+            get { return _title; }
+            set
+            {
+                if (!string.Equals(_title, value, StringComparison.Ordinal))
+                {
+                    _title = value;
+                    OnPropertyChanged("Title");
+                    OnPropertyChanged("DisplayTitle");
+                }
+            }
+        }
+
+        public string Artist
+        {
+            get { return _artist; }
+            set
+            {
+                if (!string.Equals(_artist, value, StringComparison.Ordinal))
+                {
+                    _artist = value;
+                    OnPropertyChanged("Artist");
+                    OnPropertyChanged("DisplayArtist");
+                    OnPropertyChanged("ArtistAlbumLine");
+                }
+            }
+        }
+
+        public string Album
+        {
+            get { return _album; }
+            set
+            {
+                if (!string.Equals(_album, value, StringComparison.Ordinal))
+                {
+                    _album = value;
+                    OnPropertyChanged("Album");
+                    OnPropertyChanged("DisplayAlbum");
+                    OnPropertyChanged("ArtistAlbumLine");
+                }
+            }
+        }
+
+        public string Genre
+        {
+            get { return _genre; }
+            set
+            {
+                if (!string.Equals(_genre, value, StringComparison.Ordinal))
+                {
+                    _genre = value;
+                    OnPropertyChanged("Genre");
+                }
+            }
+        }
+
+        public string TrackNumber
+        {
+            get { return _trackNumber; }
+            set
+            {
+                if (!string.Equals(_trackNumber, value, StringComparison.Ordinal))
+                {
+                    _trackNumber = value;
+                    OnPropertyChanged("TrackNumber");
+                }
+            }
+        }
+
+        public string DisplayTitle
+        {
+            get
+            {
+                return !string.IsNullOrWhiteSpace(_title) ? _title.Trim() : (DisplayName ?? FileName ?? string.Empty);
+            }
+        }
+
+        public string DisplayArtist
+        {
+            get
+            {
+                return !string.IsNullOrWhiteSpace(_artist) ? _artist.Trim() : "Unknown Artist";
+            }
+        }
+
+        public string DisplayAlbum
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(_album)) return _album.Trim();
+                try
+                {
+                    string dir = !string.IsNullOrEmpty(FilePath) ? Path.GetDirectoryName(FilePath) : null;
+                    string folder = !string.IsNullOrEmpty(dir) ? Path.GetFileName(dir) : null;
+                    if (!string.IsNullOrEmpty(folder)) return folder;
+                }
+                catch
+                {
+                }
+                return "Single";
+            }
+        }
+
+        public string ArtistAlbumLine
+        {
+            get
+            {
+                string artist = DisplayArtist;
+                string album = DisplayAlbum;
+                if (string.IsNullOrEmpty(album)) return artist;
+                return artist + "  •  " + album;
+            }
+        }
+
+        public long DurationMs
+        {
+            get { return _durationMs; }
+            set
+            {
+                if (_durationMs != value)
+                {
+                    _durationMs = value;
+                    OnPropertyChanged("DurationMs");
+                    OnPropertyChanged("DurationText");
+                }
+            }
+        }
+
+        public string DurationText
+        {
+            get { return VideoItem.FormatTime(_durationMs); }
+        }
+
+        public BitmapSource AlbumArt
+        {
+            get { return _albumArt; }
+            set
+            {
+                _albumArt = value;
+                OnPropertyChanged("AlbumArt");
+                OnPropertyChanged("HasAlbumArt");
+            }
+        }
+
+        public bool HasAlbumArt
+        {
+            get { return _albumArt != null; }
+        }
+
+        public bool IsPlaying
+        {
+            get { return _isPlaying; }
+            set
+            {
+                if (_isPlaying != value)
+                {
+                    _isPlaying = value;
+                    OnPropertyChanged("IsPlaying");
+                }
+            }
+        }
+
+        public bool IsFavorite
+        {
+            get { return _isFavorite; }
+            set
+            {
+                if (_isFavorite != value)
+                {
+                    _isFavorite = value;
+                    OnPropertyChanged("IsFavorite");
+                }
+            }
+        }
+
+        public bool InQueue
+        {
+            get { return _inQueue; }
+            set
+            {
+                if (_inQueue != value)
+                {
+                    _inQueue = value;
+                    OnPropertyChanged("InQueue");
+                }
+            }
+        }
+
+        public bool MetadataLoaded
+        {
+            get { return _metadataLoaded; }
+            set
+            {
+                if (_metadataLoaded != value)
+                {
+                    _metadataLoaded = value;
+                    OnPropertyChanged("MetadataLoaded");
+                }
+            }
+        }
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        private void OnPropertyChanged(string name)
+        {
+            PropertyChangedEventHandler handler = PropertyChanged;
+            if (handler != null) handler(this, new PropertyChangedEventArgs(name));
+        }
+    }
+
+    public sealed class AudioQueueEntry : INotifyPropertyChanged
+    {
+        private bool _isCurrent;
+        private int _indexDisplay;
+
+        public string Id { get; set; }
+        public AudioTrackItem Track { get; set; }
+
+        public string FilePath { get { return Track != null ? Track.FilePath : string.Empty; } }
+        public string DisplayTitle { get { return Track != null ? Track.DisplayTitle : string.Empty; } }
+        public string DisplayArtist { get { return Track != null ? Track.DisplayArtist : string.Empty; } }
+        public string DurationText { get { return Track != null ? Track.DurationText : "--:--"; } }
+        public BitmapSource AlbumArt { get { return Track != null ? Track.AlbumArt : null; } }
+        public string IndexFormatted { get { return _indexDisplay.ToString("D2"); } }
+
+        public bool IsCurrent
+        {
+            get { return _isCurrent; }
+            set
+            {
+                if (_isCurrent != value)
+                {
+                    _isCurrent = value;
+                    OnPropertyChanged("IsCurrent");
+                }
+            }
+        }
+
+        public int IndexDisplay
+        {
+            get { return _indexDisplay; }
+            set
+            {
+                if (_indexDisplay != value)
+                {
+                    _indexDisplay = value;
+                    OnPropertyChanged("IndexDisplay");
+                    OnPropertyChanged("IndexFormatted");
+                }
+            }
+        }
+
+        public void RefreshFromTrack()
+        {
+            OnPropertyChanged("DisplayTitle");
+            OnPropertyChanged("DisplayArtist");
+            OnPropertyChanged("DurationText");
+            OnPropertyChanged("AlbumArt");
+        }
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        private void OnPropertyChanged(string name)
+        {
+            PropertyChangedEventHandler handler = PropertyChanged;
+            if (handler != null) handler(this, new PropertyChangedEventArgs(name));
+        }
+    }
+
     public sealed class QueueEntry : INotifyPropertyChanged
     {
         private bool _isCurrent;
@@ -535,6 +837,7 @@ namespace VeloPlayer
     {
         public string LastFolder { get; set; }
         public List<string> Sources { get; private set; }
+        public List<string> MusicSources { get; private set; }
         public Key Hold2xKey { get; set; }
         public int Volume { get; set; }
         public bool Muted { get; set; }
@@ -542,17 +845,20 @@ namespace VeloPlayer
         public bool Shuffle { get; set; }
         public bool QueueOpen { get; set; }
         public SortMode Sort { get; set; }
+        public AudioSortMode MusicSort { get; set; }
         public bool AutoHideNav { get; set; }
         public bool InAppPip { get; set; }
         public string TmdbApiKey { get; set; }
         public bool ShowTmdbEpisodeNames { get; set; }
         public HashSet<string> Favorites { get; private set; }
+        public HashSet<string> MusicFavorites { get; private set; }
         public Dictionary<string, FolderCategory> FolderCategories { get; private set; }
 
         public AppSettings()
         {
             LastFolder = string.Empty;
             Sources = new List<string>();
+            MusicSources = new List<string>();
             Hold2xKey = Key.S;
             Volume = 85;
             Muted = false;
@@ -560,11 +866,13 @@ namespace VeloPlayer
             Shuffle = false;
             QueueOpen = true;
             Sort = SortMode.NameAsc;
+            MusicSort = AudioSortMode.TitleAsc;
             AutoHideNav = false;
             InAppPip = false;
             TmdbApiKey = string.Empty;
             ShowTmdbEpisodeNames = true;
             Favorites = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            MusicFavorites = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             FolderCategories = new Dictionary<string, FolderCategory>(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -629,6 +937,40 @@ namespace VeloPlayer
             return removed;
         }
 
+        public bool AddMusicSource(string folderPath)
+        {
+            string norm = NormalizeFolderPath(folderPath);
+            if (string.IsNullOrEmpty(norm)) return false;
+
+            for (int i = 0; i < MusicSources.Count; i++)
+            {
+                if (string.Equals(MusicSources[i], norm, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            MusicSources.Add(norm);
+            return true;
+        }
+
+        public bool RemoveMusicSource(string folderPath)
+        {
+            string norm = NormalizeFolderPath(folderPath);
+            if (string.IsNullOrEmpty(norm)) return false;
+
+            bool removed = false;
+            for (int i = MusicSources.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(MusicSources[i], norm, StringComparison.OrdinalIgnoreCase))
+                {
+                    MusicSources.RemoveAt(i);
+                    removed = true;
+                }
+            }
+            return removed;
+        }
+
         public FolderCategory GetFolderCategory(string folderPath)
         {
             string norm = NormalizeFolderPath(folderPath);
@@ -672,6 +1014,24 @@ namespace VeloPlayer
                 "VeloPlayer");
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
             return Path.Combine(dir, "favorites.txt");
+        }
+
+        private static string GetMusicSourcesPath()
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "VeloPlayer");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "music_sources.txt");
+        }
+
+        private static string GetMusicFavoritesPath()
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "VeloPlayer");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "music_favorites.txt");
         }
 
         private static string GetSettingsPath()
@@ -736,6 +1096,11 @@ namespace VeloPlayer
                         {
                             SortMode sm;
                             if (Enum.TryParse<SortMode>(v, true, out sm)) s.Sort = sm;
+                        }
+                        else if (k == "MusicSort")
+                        {
+                            AudioSortMode asm;
+                            if (Enum.TryParse<AudioSortMode>(v, true, out asm)) s.MusicSort = asm;
                         }
                         else if (k == "AutoHideNav")
                         {
@@ -803,6 +1168,24 @@ namespace VeloPlayer
                         if (!string.IsNullOrWhiteSpace(f)) s.Favorites.Add(f.Trim());
                     }
                 }
+
+                string musicSourcesPath = GetMusicSourcesPath();
+                if (File.Exists(musicSourcesPath))
+                {
+                    foreach (string src in File.ReadAllLines(musicSourcesPath))
+                    {
+                        if (!string.IsNullOrWhiteSpace(src)) s.AddMusicSource(src);
+                    }
+                }
+
+                string musicFavPath = GetMusicFavoritesPath();
+                if (File.Exists(musicFavPath))
+                {
+                    foreach (string f in File.ReadAllLines(musicFavPath))
+                    {
+                        if (!string.IsNullOrWhiteSpace(f)) s.MusicFavorites.Add(f.Trim());
+                    }
+                }
             }
             catch
             {
@@ -823,6 +1206,7 @@ namespace VeloPlayer
                 lines.Add("Shuffle=" + Shuffle.ToString());
                 lines.Add("QueueOpen=" + QueueOpen.ToString());
                 lines.Add("Sort=" + Sort.ToString());
+                lines.Add("MusicSort=" + MusicSort.ToString());
                 lines.Add("AutoHideNav=" + AutoHideNav.ToString());
                 lines.Add("InAppPip=" + InAppPip.ToString());
                 lines.Add("TmdbApiKey=" + (TmdbApiKey ?? string.Empty));
@@ -841,6 +1225,12 @@ namespace VeloPlayer
                 string[] favArr = new string[Favorites.Count];
                 Favorites.CopyTo(favArr);
                 File.WriteAllLines(GetFavoritesPath(), favArr);
+
+                File.WriteAllLines(GetMusicSourcesPath(), MusicSources.ToArray());
+
+                string[] musicFavArr = new string[MusicFavorites.Count];
+                MusicFavorites.CopyTo(musicFavArr);
+                File.WriteAllLines(GetMusicFavoritesPath(), musicFavArr);
             }
             catch
             {
